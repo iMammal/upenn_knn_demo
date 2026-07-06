@@ -19,6 +19,8 @@ import pandas as pd
 
 CLUSTER_HEADER = "UPENNModuleClustering"
 INDEX_HEADER = ["subjectID", "network", "topology"]
+LABEL_NAMESPACE_FILE = "label_namespace.json"
+LABEL_NAMESPACE_VERSION = 1
 
 
 def parse_args() -> argparse.Namespace:
@@ -35,8 +37,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-percentile", type=float, default=95.0)
     parser.add_argument("--dataset-name", required=True)
     parser.add_argument("--subject-id", required=True)
+    parser.add_argument("--run-id")
     parser.add_argument("--lut-name", required=True)
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--append-dataset", action="store_true")
+    parser.add_argument(
+        "--label-mode",
+        choices=["local", "global", "atlas"],
+        default="local",
+    )
     parser.add_argument(
         "--write-sparse-json",
         action="store_true",
@@ -74,32 +83,159 @@ def read_index_rows(index_path: Path) -> list[dict[str, str]]:
         return list(reader)
 
 
-def should_append_index_row(
-    index_path: Path, subject_id: str, network_name: str, topology_name: str
-) -> bool:
+def merge_index_row(
+    index_path: Path,
+    subject_id: str,
+    network_name: str,
+    topology_name: str,
+    append_dataset: bool,
+) -> None:
+    row = {
+        "subjectID": subject_id,
+        "network": network_name,
+        "topology": topology_name,
+    }
+    if not append_dataset or not index_path.exists():
+        with index_path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=INDEX_HEADER)
+            writer.writeheader()
+            writer.writerow(row)
+        return
+
     rows = read_index_rows(index_path)
-    matching = [row for row in rows if row["subjectID"] == subject_id]
-    if not matching:
-        return True
-    if len(matching) > 1:
+    matches = [idx for idx, existing in enumerate(rows) if existing["subjectID"] == subject_id]
+    if len(matches) > 1:
         raise ValueError(f"{index_path} contains duplicate subjectID {subject_id!r}")
 
-    row = matching[0]
-    if row["network"] == network_name and row["topology"] == topology_name:
-        return False
-    raise ValueError(
-        f"{index_path} already contains subjectID {subject_id!r} "
-        f"with network={row['network']!r}, topology={row['topology']!r}"
+    if matches:
+        rows[matches[0]] = row
+    else:
+        rows.append(row)
+
+    with index_path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=INDEX_HEADER)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def infer_run_id(run_dir: Path, cluster_file: str) -> str:
+    def extract_tokens(value: str) -> list[str]:
+        return re.findall(r"(?:^|[_-])(n\d+|s\d+|k\d+|c\d+)(?=$|[_-])", value)
+
+    tokens: list[str] = []
+    for value in (run_dir.name, Path(cluster_file).stem):
+        for token in extract_tokens(value):
+            if token not in tokens:
+                tokens.append(token)
+    if tokens:
+        return "_".join(tokens)
+    return f"{run_dir.name}_{Path(cluster_file).stem}"
+
+
+def namespace_key(subject_id: str, run_id: str) -> str:
+    return f"{subject_id}::{run_id}"
+
+
+def load_label_namespace(path: Path) -> dict:
+    if not path.exists():
+        return {"version": LABEL_NAMESPACE_VERSION, "next_label_base": 0, "namespaces": {}}
+
+    with path.open() as handle:
+        payload = json.load(handle)
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} must contain a JSON object")
+    if payload.get("version", LABEL_NAMESPACE_VERSION) != LABEL_NAMESPACE_VERSION:
+        raise ValueError(f"{path} has unsupported version")
+
+    namespaces = payload.get("namespaces", {})
+    if not isinstance(namespaces, dict):
+        raise ValueError(f"{path} namespaces must be an object")
+
+    normalized: dict[str, dict[str, int | str]] = {}
+    for key, entry in namespaces.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path} namespace entry for {key!r} must be an object")
+        required = {"subject_id", "run_id", "label_base", "node_count"}
+        missing = required - set(entry)
+        if missing:
+            raise ValueError(
+                f"{path} namespace entry for {key!r} is missing: {', '.join(sorted(missing))}"
+            )
+        normalized[key] = {
+            "subject_id": str(entry["subject_id"]),
+            "run_id": str(entry["run_id"]),
+            "label_base": int(entry["label_base"]),
+            "node_count": int(entry["node_count"]),
+        }
+
+    ranges = sorted(
+        (entry["label_base"] + 1, entry["label_base"] + entry["node_count"], key)
+        for key, entry in normalized.items()
     )
+    max_label_base = max((end for _start, end, _key in ranges), default=0)
+    for (start, end, key), (next_start, next_end, next_key) in zip(ranges, ranges[1:]):
+        if next_start <= end:
+            raise ValueError(
+                f"{path} contains overlapping label ranges for {key!r} and {next_key!r}"
+            )
+
+    next_label_base = payload.get("next_label_base")
+    if next_label_base is None:
+        next_label_base = max_label_base
+    else:
+        next_label_base = int(next_label_base)
+        if next_label_base < max_label_base:
+            raise ValueError(f"{path} next_label_base is smaller than the occupied label ranges")
+
+    return {
+        "version": LABEL_NAMESPACE_VERSION,
+        "next_label_base": int(next_label_base),
+        "namespaces": normalized,
+    }
 
 
-def append_index_row(index_path: Path, subject_id: str, network_name: str, topology_name: str) -> None:
-    write_header = not index_path.exists()
-    with index_path.open("a" if index_path.exists() else "w", newline="") as handle:
-        writer = csv.writer(handle)
-        if write_header:
-            writer.writerow(INDEX_HEADER)
-        writer.writerow([subject_id, network_name, topology_name])
+def save_label_namespace(path: Path, namespace: dict) -> None:
+    payload = {
+        "version": LABEL_NAMESPACE_VERSION,
+        "next_label_base": int(namespace["next_label_base"]),
+        "namespaces": {
+            key: {
+                "subject_id": entry["subject_id"],
+                "run_id": entry["run_id"],
+                "label_base": int(entry["label_base"]),
+                "node_count": int(entry["node_count"]),
+            }
+            for key, entry in sorted(namespace["namespaces"].items())
+        },
+    }
+    with path.open("w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+
+
+def allocate_label_namespace(
+    namespace_path: Path, subject_id: str, run_id: str, node_count: int
+) -> dict[str, int | str]:
+    namespace = load_label_namespace(namespace_path)
+    key = namespace_key(subject_id, run_id)
+    entry = namespace["namespaces"].get(key)
+    if entry is not None:
+        if int(entry["node_count"]) != node_count:
+            raise ValueError(
+                f"{namespace_path} already assigns {key!r} to {int(entry['node_count'])} nodes"
+            )
+        return entry
+
+    label_base = int(namespace["next_label_base"])
+    entry = {
+        "subject_id": subject_id,
+        "run_id": run_id,
+        "label_base": label_base,
+        "node_count": node_count,
+    }
+    namespace["namespaces"][key] = entry
+    namespace["next_label_base"] = label_base + node_count
+    save_label_namespace(namespace_path, namespace)
+    return entry
 
 
 def pick_coordinate_columns(nodes: pd.DataFrame) -> tuple[str, str, str]:
@@ -258,6 +394,69 @@ def format_metadata_value(value: object) -> object:
     return value
 
 
+def build_lut_rows(
+    case_id: str,
+    subject_id: str,
+    run_id: str,
+    labels: list[int],
+    local_labels: list[int],
+    nodes: pd.DataFrame,
+    coords: np.ndarray,
+    clusters: list[int],
+    metrics: dict,
+    edge_stats: tuple[list[int], list[float]],
+    graph_seed: int | None,
+    knn_k: int | None,
+    label_mode: str,
+) -> tuple[list[dict[str, object]], list[str]]:
+    midpoint = float(np.median(coords[:, 0]))
+    hemispheres = ["left" if xyz[0] < midpoint else "right" for xyz in coords]
+    seg_col = pick_seg_column(nodes)
+    degree, strength = edge_stats
+
+    rows: list[dict[str, object]] = []
+    for idx, (label, local_label, xyz, cluster, hemi) in enumerate(
+        zip(labels, local_labels, coords, clusters, hemispheres)
+    ):
+        node_id = nodes["node_id"].iloc[idx] if "node_id" in nodes.columns else idx
+        seg_value = nodes[seg_col].iloc[idx] if seg_col else ""
+        row: dict[str, object] = {
+            "label": label,
+            "Anatomy": f"{hemi}_module_{cluster}",
+            "region_name": f"{case_id} node {node_id}",
+            "hemisphere": hemi,
+            "case_id": case_id,
+            "node_id": format_metadata_value(node_id),
+            "seg_label": format_metadata_value(seg_value),
+            "module": cluster,
+            "x": format_float(xyz[0]),
+            "y": format_float(xyz[1]),
+            "z": format_float(xyz[2]),
+            "graph_seed": graph_seed if graph_seed is not None else "",
+            "knn_k": knn_k if knn_k is not None else "",
+            "node_count": len(labels),
+            "degree": degree[idx],
+            "strength": format_float(strength[idx]),
+        }
+        if label_mode == "global":
+            row.update(
+                {
+                    "subject_id": subject_id,
+                    "run_id": run_id,
+                    "local_label": local_label,
+                }
+            )
+        rows.append(row)
+    return rows, hemispheres
+
+
+def write_lut_table(path: Path, fieldnames: list[str], rows: list[dict[str, object]]) -> None:
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=";")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def write_lut(
     path: Path,
     case_id: str,
@@ -270,11 +469,21 @@ def write_lut(
     graph_seed: int | None,
     knn_k: int | None,
 ) -> list[str]:
-    midpoint = float(np.median(coords[:, 0]))
-    hemispheres = ["left" if xyz[0] < midpoint else "right" for xyz in coords]
-    seg_col = pick_seg_column(nodes)
-    degree, strength = edge_stats
-
+    rows, hemispheres = build_lut_rows(
+        case_id=case_id,
+        subject_id=case_id,
+        run_id="",
+        labels=labels,
+        local_labels=labels,
+        nodes=nodes,
+        coords=coords,
+        clusters=clusters,
+        metrics=metrics,
+        edge_stats=edge_stats,
+        graph_seed=graph_seed,
+        knn_k=knn_k,
+        label_mode="local",
+    )
     fieldnames = [
         "label",
         "Anatomy",
@@ -293,33 +502,138 @@ def write_lut(
         "degree",
         "strength",
     ]
-    with path.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter=";")
-        writer.writeheader()
-        for idx, (label, xyz, cluster, hemi) in enumerate(zip(labels, coords, clusters, hemispheres)):
-            node_id = nodes["node_id"].iloc[idx] if "node_id" in nodes.columns else idx
-            seg_value = nodes[seg_col].iloc[idx] if seg_col else ""
-            writer.writerow(
-                {
-                    "label": label,
-                    "Anatomy": f"{hemi}_module_{cluster}",
-                    "region_name": f"{case_id} node {node_id}",
-                    "hemisphere": hemi,
-                    "case_id": case_id,
-                    "node_id": format_metadata_value(node_id),
-                    "seg_label": format_metadata_value(seg_value),
-                    "module": cluster,
-                    "x": format_float(xyz[0]),
-                    "y": format_float(xyz[1]),
-                    "z": format_float(xyz[2]),
-                    "graph_seed": graph_seed if graph_seed is not None else "",
-                    "knn_k": knn_k if knn_k is not None else "",
-                    "node_count": len(labels),
-                    "degree": degree[idx],
-                    "strength": format_float(strength[idx]),
-                }
-            )
+    write_lut_table(path, fieldnames, rows)
     return hemispheres
+
+
+def normalize_lut_row(row: dict[str, object], fieldnames: list[str]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for field in fieldnames:
+        value = row.get(field, "")
+        normalized[field] = "" if value is None else str(value)
+    return normalized
+
+
+def read_lut_table(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    if not path.exists():
+        return [], []
+    with path.open(newline="") as handle:
+        reader = csv.DictReader(handle, delimiter=";")
+        fieldnames = reader.fieldnames or []
+        rows = [dict(row) for row in reader]
+    return fieldnames, rows
+
+
+def merge_lut_rows(
+    path: Path,
+    rows: list[dict[str, object]],
+    fieldnames: list[str],
+    label_mode: str,
+    subject_id: str,
+    run_id: str,
+) -> None:
+    existing_fieldnames, existing_rows = read_lut_table(path)
+    if existing_rows and existing_fieldnames != fieldnames:
+        raise ValueError(f"{path} already exists with an incompatible LUT schema")
+
+    existing = [normalize_lut_row(row, fieldnames) for row in existing_rows]
+    new_rows = [normalize_lut_row(row, fieldnames) for row in rows]
+
+    if label_mode == "global":
+        existing = [
+            row
+            for row in existing
+            if not (row.get("subject_id") == subject_id and row.get("run_id") == run_id)
+        ]
+        label_owner: dict[str, tuple[str, str]] = {}
+        for row in existing:
+            label = row["label"]
+            owner = (row.get("subject_id", ""), row.get("run_id", ""))
+            if label in label_owner and label_owner[label] != owner:
+                raise ValueError(f"{path} contains duplicate label {label!r}")
+            label_owner[label] = owner
+
+        for row in new_rows:
+            label = row["label"]
+            owner = (row.get("subject_id", ""), row.get("run_id", ""))
+            existing_owner = label_owner.get(label)
+            if existing_owner is not None and existing_owner != owner:
+                raise ValueError(
+                    f"{path} label {label!r} already belongs to "
+                    f"{existing_owner[0]!r}/{existing_owner[1]!r}"
+                )
+            label_owner[label] = owner
+
+            existing = [candidate for candidate in existing if candidate["label"] != label]
+            existing.append(row)
+    elif label_mode == "atlas":
+        label_rows: dict[str, dict[str, str]] = {row["label"]: row for row in existing}
+        for row in new_rows:
+            label = row["label"]
+            existing_row = label_rows.get(label)
+            if existing_row is None:
+                label_rows[label] = row
+                continue
+            if existing_row != row:
+                raise ValueError(f"{path} label {label!r} has conflicting LUT rows")
+        existing = list(label_rows.values())
+    else:
+        raise ValueError(f"unsupported LUT merge mode: {label_mode}")
+
+    existing.sort(key=lambda row: int(row["label"]))
+    write_lut_table(path, fieldnames, existing)
+
+
+def lut_fieldnames(label_mode: str) -> list[str]:
+    base = [
+        "label",
+        "Anatomy",
+        "region_name",
+        "hemisphere",
+        "case_id",
+        "node_id",
+        "seg_label",
+        "module",
+        "x",
+        "y",
+        "z",
+        "graph_seed",
+        "knn_k",
+        "node_count",
+        "degree",
+        "strength",
+    ]
+    if label_mode == "global":
+        return [
+            "label",
+            "Anatomy",
+            "region_name",
+            "hemisphere",
+            "case_id",
+            "subject_id",
+            "run_id",
+            "local_label",
+            "node_id",
+            "seg_label",
+            "module",
+            "x",
+            "y",
+            "z",
+            "graph_seed",
+            "knn_k",
+            "node_count",
+            "degree",
+            "strength",
+        ]
+    return base
+
+
+def topology_labels_for_mode(
+    local_labels: list[int], label_mode: str, label_base: int = 0
+) -> list[int]:
+    if label_mode == "global":
+        return [label_base + label for label in local_labels]
+    return local_labels
 
 
 def write_edges(path: Path, edges: list[tuple[int, int, float]]) -> None:
@@ -400,6 +714,7 @@ def write_metadata(
     path: Path,
     case_id: str,
     subject_id: str,
+    run_id: str,
     run_dir: Path,
     node_count: int,
     metrics: dict,
@@ -408,10 +723,14 @@ def write_metadata(
     clusters: list[int],
     edge_mode: str,
     top_edges: int,
+    label_mode: str,
+    append_dataset: bool,
+    label_base: int | None = None,
 ) -> None:
     metadata = {
         "case_id": case_id,
         "subject_id": subject_id,
+        "run_id": run_id,
         "source_run": str(run_dir),
         "node_count": node_count,
         "knn_k": infer_knn_k(metrics, edge_file),
@@ -422,8 +741,12 @@ def write_metadata(
         "cluster_count": len(set(clusters)),
         "edge_filter_mode": edge_mode,
         "top_edges": top_edges,
+        "label_mode": label_mode,
+        "append_dataset": append_dataset,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
+    if label_base is not None:
+        metadata["label_base"] = label_base
     with path.open("w") as handle:
         json.dump(metadata, handle, indent=2, sort_keys=True)
 
@@ -441,7 +764,7 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
 
     coord_cols = pick_coordinate_columns(nodes)
     coords = nodes.loc[:, coord_cols].to_numpy(dtype=float)
-    labels = list(range(1, len(nodes) + 1))
+    local_labels = list(range(1, len(nodes) + 1))
     clusters = remap_clusters(nodes, clusters_df)
     edges = filtered_edges(
         edge_path=edge_path,
@@ -457,6 +780,15 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
     dataset_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
 
+    run_id = args.run_id or infer_run_id(args.run_dir, args.cluster_file)
+    label_base = 0
+    labels = topology_labels_for_mode(local_labels, args.label_mode)
+    namespace_path = dataset_dir / LABEL_NAMESPACE_FILE
+    if args.label_mode == "global":
+        namespace_entry = allocate_label_namespace(namespace_path, args.subject_id, run_id, len(nodes))
+        label_base = int(namespace_entry["label_base"])
+        labels = topology_labels_for_mode(local_labels, args.label_mode, label_base)
+
     prefix = args.subject_id
     topology_path = dataset_dir / f"{prefix}_topology.csv"
     edge_csv_path = dataset_dir / f"{prefix}_edges.csv"
@@ -466,9 +798,6 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
     lut_path = data_dir / f"LookupTable_{args.lut_name}.csv"
     index_path = dataset_dir / "index.txt"
     network_name = edge_json_path.name if args.write_sparse_json else edge_csv_path.name
-    append_to_index = should_append_index_row(
-        index_path, args.subject_id, network_name, topology_path.name
-    )
 
     write_topology(topology_path, labels, coords, clusters)
     write_edges(edge_csv_path, edges)
@@ -476,23 +805,49 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
         write_sparse_json(edge_json_path, len(nodes), edges)
 
     edge_stats = compute_node_edge_stats(len(nodes), edges)
-    hemispheres = write_lut(
-        lut_path,
-        args.subject_id,
-        labels,
-        nodes,
-        coords,
-        clusters,
-        metrics,
-        edge_stats,
-        infer_seed(args.run_dir.name, args.cluster_file),
-        infer_knn_k(metrics, args.edge_file),
-    )
+    if args.label_mode == "local":
+        hemispheres = write_lut(
+            lut_path,
+            args.subject_id,
+            labels,
+            nodes,
+            coords,
+            clusters,
+            metrics,
+            edge_stats,
+            infer_seed(args.run_dir.name, args.cluster_file),
+            infer_knn_k(metrics, args.edge_file),
+        )
+    else:
+        lut_rows, hemispheres = build_lut_rows(
+            case_id=args.subject_id,
+            subject_id=args.subject_id,
+            run_id=run_id,
+            labels=labels,
+            local_labels=local_labels,
+            nodes=nodes,
+            coords=coords,
+            clusters=clusters,
+            metrics=metrics,
+            edge_stats=edge_stats,
+            graph_seed=infer_seed(args.run_dir.name, args.cluster_file),
+            knn_k=infer_knn_k(metrics, args.edge_file),
+            label_mode=args.label_mode,
+        )
+        merge_lut_rows(
+            lut_path,
+            lut_rows,
+            lut_fieldnames(args.label_mode),
+            args.label_mode,
+            args.subject_id,
+            run_id,
+        )
     write_cluster_summary(cluster_summary_path, coords, clusters, hemispheres, nodes)
     write_metadata(
         metadata_path,
         case_id=metrics.get("case_id", args.subject_id),
         subject_id=args.subject_id,
+        run_id=run_id,
         run_dir=args.run_dir,
         node_count=len(nodes),
         metrics=metrics,
@@ -501,10 +856,18 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
         clusters=clusters,
         edge_mode=args.edge_mode,
         top_edges=args.top_edges,
+        label_mode=args.label_mode,
+        append_dataset=args.append_dataset,
+        label_base=label_base if args.label_mode == "global" else None,
     )
 
-    if append_to_index:
-        append_index_row(index_path, args.subject_id, network_name, topology_path.name)
+    merge_index_row(
+        index_path,
+        args.subject_id,
+        network_name,
+        topology_path.name,
+        args.append_dataset,
+    )
 
     return {
         "index": index_path,
@@ -514,6 +877,7 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
         "lut": lut_path,
         "metadata": metadata_path,
         "cluster_summary": cluster_summary_path,
+        **({"namespace": namespace_path} if args.label_mode == "global" else {}),
     }
 
 

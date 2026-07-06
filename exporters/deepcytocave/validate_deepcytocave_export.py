@@ -7,10 +7,12 @@ import argparse
 import csv
 import json
 import math
+from collections import Counter
 from pathlib import Path
 
 
 INDEX_HEADER = ["subjectID", "network", "topology"]
+LABEL_NAMESPACE_FILE = "label_namespace.json"
 REQUIRED_LUT_COLUMNS = {"label", "Anatomy", "region_name", "hemisphere"}
 
 
@@ -57,7 +59,21 @@ def validate_index(dataset_dir: Path, errors: list[str]) -> list[dict[str, str]]
         if reader.fieldnames != INDEX_HEADER:
             errors.append("index.txt header must be subjectID,network,topology")
             return []
-        return list(reader)
+        rows = list(reader)
+
+    seen_subject_ids: set[str] = set()
+    for row_num, row in enumerate(rows, start=2):
+        subject_id = (row.get("subjectID") or "").strip()
+        network = (row.get("network") or "").strip()
+        topology = (row.get("topology") or "").strip()
+        if not subject_id or not network or not topology:
+            errors.append(f"index row {row_num} must contain subjectID, network, and topology")
+            continue
+        if subject_id in seen_subject_ids:
+            errors.append(f"index.txt contains duplicate subjectID {subject_id!r}")
+        seen_subject_ids.add(subject_id)
+
+    return rows
 
 
 def validate_topology(path: Path, errors: list[str]) -> tuple[list[str], list[int]]:
@@ -102,6 +118,8 @@ def validate_topology(path: Path, errors: list[str]) -> tuple[list[str], list[in
         except ValueError:
             errors.append(f"topology row {row_num} cluster ID is not an integer")
 
+    if len(labels) != len(set(labels)):
+        errors.append("topology labels must be unique within each topology file")
     if clusters:
         unique = sorted(set(clusters))
         expected = list(range(1, max(unique) + 1))
@@ -151,11 +169,74 @@ def validate_edge_json(path: Path, node_count: int, errors: list[str]) -> None:
         errors.append("sparse JSON size must be at least [N, N]")
 
 
-def validate_lut(path: Path, topology_labels: list[str], errors: list[str]) -> None:
+def validate_label_namespace(path: Path, errors: list[str]) -> bool:
+    if not path.exists():
+        return False
+    try:
+        with path.open() as handle:
+            payload = json.load(handle)
+    except Exception as exc:
+        errors.append(f"could not read label namespace: {path}: {exc}")
+        return False
+
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        errors.append(f"label namespace must be a version 1 JSON object: {path}")
+        return False
+
+    namespaces = payload.get("namespaces")
+    if not isinstance(namespaces, dict):
+        errors.append(f"label namespace namespaces must be an object: {path}")
+        return False
+
+    ranges: list[tuple[int, int, str]] = []
+    for key, entry in namespaces.items():
+        if not isinstance(entry, dict):
+            errors.append(f"label namespace entry {key!r} must be an object")
+            continue
+        required = {"subject_id", "run_id", "label_base", "node_count"}
+        missing = required - set(entry)
+        if missing:
+            errors.append(
+                f"label namespace entry {key!r} is missing: {', '.join(sorted(missing))}"
+            )
+            continue
+        try:
+            label_base = int(entry["label_base"])
+            node_count = int(entry["node_count"])
+        except Exception:
+            errors.append(f"label namespace entry {key!r} has non-integer label_base/node_count")
+            continue
+        ranges.append((label_base + 1, label_base + node_count, key))
+
+    ranges.sort()
+    max_end = max((end for _start, end, _key in ranges), default=0)
+    for current, nxt in zip(ranges, ranges[1:]):
+        if nxt[0] <= current[1]:
+            errors.append(
+                f"label namespace has overlapping label ranges for {current[2]!r} and {nxt[2]!r}"
+            )
+
+    next_label_base = payload.get("next_label_base")
+    if next_label_base is not None:
+        try:
+            next_label_base = int(next_label_base)
+        except Exception:
+            errors.append(f"label namespace next_label_base must be an integer: {path}")
+        else:
+            if next_label_base < max_end:
+                errors.append(f"label namespace next_label_base is smaller than occupied label ranges: {path}")
+    return True
+
+
+def validate_lut(
+    path: Path, topology_labels: list[str], errors: list[str]
+) -> tuple[dict[str, dict[str, str]], bool]:
     if not path.exists():
         errors.append(f"missing LUT file: {path}")
-        return
-    first_line = path.read_text().splitlines()[0] if path.read_text().splitlines() else ""
+        return {}, False
+
+    text = path.read_text()
+    first_line = text.splitlines()[0] if text.splitlines() else ""
     if ";" not in first_line:
         errors.append("LUT must be semicolon-delimited")
 
@@ -165,17 +246,28 @@ def validate_lut(path: Path, topology_labels: list[str], errors: list[str]) -> N
         missing = REQUIRED_LUT_COLUMNS - fieldnames
         if missing:
             errors.append(f"LUT missing required columns: {', '.join(sorted(missing))}")
-            return
+            return {}, False
         lut_rows = list(reader)
+        is_global_schema = {"subject_id", "run_id", "local_label"}.issubset(fieldnames)
 
-    lut_labels = {row["label"] for row in lut_rows}
-    missing_labels = sorted(set(topology_labels) - lut_labels)
+    label_counts = Counter(row["label"] for row in lut_rows)
+    duplicate_labels = sorted(label for label, count in label_counts.items() if count > 1)
+    if duplicate_labels:
+        errors.append(f"LUT contains duplicate labels: {', '.join(duplicate_labels[:10])}")
+
+    lut_by_label = {}
+    for row in lut_rows:
+        lut_by_label.setdefault(row["label"], row)
+
+    missing_labels = sorted({label for label in topology_labels if label not in lut_by_label})
     if missing_labels:
         errors.append(f"LUT is missing topology labels: {', '.join(missing_labels[:10])}")
 
     bad_hemi = sorted({row["hemisphere"] for row in lut_rows if row["hemisphere"] not in {"left", "right"}})
     if bad_hemi:
         errors.append(f"LUT hemisphere values must be only left/right: {', '.join(bad_hemi)}")
+
+    return lut_by_label, is_global_schema
 
 
 def validate_export(export_dir: Path, dataset_name: str | None = None, lut_name: str | None = None) -> list[str]:
@@ -186,20 +278,36 @@ def validate_export(export_dir: Path, dataset_name: str | None = None, lut_name:
     except Exception as exc:
         return [str(exc)]
 
+    namespace_exists = validate_label_namespace(dataset_dir / LABEL_NAMESPACE_FILE, errors)
     index_rows = validate_index(dataset_dir, errors)
     all_labels: list[str] = []
+    seen_labels: set[str] = set()
     for row in index_rows:
-        topology_path = dataset_dir / row["topology"]
+        network_name = row["network"]
+        topology_name = row["topology"]
+
+        topology_path = dataset_dir / topology_name
         labels, _clusters = validate_topology(topology_path, errors)
+        if namespace_exists:
+            for label in labels:
+                if label in seen_labels:
+                    errors.append(f"global label {label} appears in more than one topology")
+                seen_labels.add(label)
         all_labels.extend(labels)
 
-        network_path = dataset_dir / row["network"]
+        network_path = dataset_dir / network_name
         if network_path.suffix == ".json":
             validate_edge_json(network_path, len(labels), errors)
         else:
             validate_edge_csv(network_path, len(labels), errors)
 
-    validate_lut(lut_path, all_labels, errors)
+    _lut_by_label, is_global_schema = validate_lut(lut_path, all_labels, errors)
+    if is_global_schema and not namespace_exists:
+        # Global exports should carry the namespace file, but the LUT schema is
+        # enough to keep the validator strict if the file was removed.
+        namespace_exists = True
+    if namespace_exists and len(seen_labels) != len(all_labels):
+        errors.append("global labels must be unique across all topologies in the dataset")
     return errors
 
 

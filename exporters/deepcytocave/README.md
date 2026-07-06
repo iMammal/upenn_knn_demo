@@ -15,7 +15,9 @@ python exporters/deepcytocave/export_deepcytocave_case.py \
   --dataset-name UPENN_GBM \
   --subject-id UPENN-GBM-00375_11 \
   --lut-name upenn_gbm \
-  --out-dir deepcytocave_exports/UPENN_GBM
+  --out-dir deepcytocave_exports/UPENN_GBM \
+  --append-dataset \
+  --label-mode global
 ```
 
 The export layout is:
@@ -32,13 +34,23 @@ deepcytocave_exports/UPENN_GBM/
     LookupTable_upenn_gbm.csv
 ```
 
-Reusing an existing `--out-dir` with a different `--dataset-name` writes a
-separate `data/<dataset-name>/index.txt` and leaves other dataset folders'
-indexes unchanged. Reusing the same dataset folder with a new `--subject-id`
-appends a row to that dataset's `index.txt`. If the subject ID already exists
-with different network/topology filenames, the exporter fails before rewriting
-that subject's files; re-exporting the same subject with the same filenames
-refreshes the files without duplicating the index row.
+`--append-dataset` makes `index.txt` behave like a merge keyed by `subjectID`
+instead of a full overwrite. Existing subject rows are updated in place and new
+subjects are appended.
+
+`--label-mode` controls how topology labels are written:
+
+- `local`: the historical `1..N` sampled-node labels. This is the default.
+- `global`: allocates a persistent label namespace per `subjectID`/`run_id`
+  and writes global labels into the topology. The merged LUT gains
+  `subject_id`, `run_id`, and `local_label` columns, and the dataset root gets
+  a `label_namespace.json` file.
+- `atlas`: keeps the shared `1..N` labels but only merges LUT rows when the
+  full row content matches exactly. This is useful when multiple runs truly
+  share the same atlas label space.
+
+`--run-id` is optional. If omitted, the exporter infers a run key from the run
+folder name and cluster file name, for example `n64000_s0_k20_c64`.
 
 The topology file uses DeepCytoCave's manually interpreted header pattern:
 

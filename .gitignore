@@ -10,6 +10,7 @@ PKG - UPENN-GBM-NIfTI/
 
 # Generated outputs
 outputs/
+projects/
 replicates/
 logs/
 ARCHIVE/
@@ -37,3 +38,4 @@ module_metrics_kmeans_*.json
 .DS_Store
 .vscode/
 .idea/
+/notes/
