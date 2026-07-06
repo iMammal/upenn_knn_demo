@@ -18,6 +18,7 @@ import pandas as pd
 
 
 CLUSTER_HEADER = "UPENNModuleClustering"
+INDEX_HEADER = ["subjectID", "network", "topology"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +62,44 @@ def read_json(path: Path) -> dict:
         return {}
     with path.open() as handle:
         return json.load(handle)
+
+
+def read_index_rows(index_path: Path) -> list[dict[str, str]]:
+    if not index_path.exists():
+        return []
+    with index_path.open(newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames != INDEX_HEADER:
+            raise ValueError(f"{index_path} header must be subjectID,network,topology")
+        return list(reader)
+
+
+def should_append_index_row(
+    index_path: Path, subject_id: str, network_name: str, topology_name: str
+) -> bool:
+    rows = read_index_rows(index_path)
+    matching = [row for row in rows if row["subjectID"] == subject_id]
+    if not matching:
+        return True
+    if len(matching) > 1:
+        raise ValueError(f"{index_path} contains duplicate subjectID {subject_id!r}")
+
+    row = matching[0]
+    if row["network"] == network_name and row["topology"] == topology_name:
+        return False
+    raise ValueError(
+        f"{index_path} already contains subjectID {subject_id!r} "
+        f"with network={row['network']!r}, topology={row['topology']!r}"
+    )
+
+
+def append_index_row(index_path: Path, subject_id: str, network_name: str, topology_name: str) -> None:
+    write_header = not index_path.exists()
+    with index_path.open("a" if index_path.exists() else "w", newline="") as handle:
+        writer = csv.writer(handle)
+        if write_header:
+            writer.writerow(INDEX_HEADER)
+        writer.writerow([subject_id, network_name, topology_name])
 
 
 def pick_coordinate_columns(nodes: pd.DataFrame) -> tuple[str, str, str]:
@@ -426,12 +465,15 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
     cluster_summary_path = dataset_dir / f"{prefix}_cluster_summary.csv"
     lut_path = data_dir / f"LookupTable_{args.lut_name}.csv"
     index_path = dataset_dir / "index.txt"
+    network_name = edge_json_path.name if args.write_sparse_json else edge_csv_path.name
+    append_to_index = should_append_index_row(
+        index_path, args.subject_id, network_name, topology_path.name
+    )
 
     write_topology(topology_path, labels, coords, clusters)
     write_edges(edge_csv_path, edges)
     if args.write_sparse_json:
         write_sparse_json(edge_json_path, len(nodes), edges)
-    network_name = edge_json_path.name if args.write_sparse_json else edge_csv_path.name
 
     edge_stats = compute_node_edge_stats(len(nodes), edges)
     hemispheres = write_lut(
@@ -461,10 +503,8 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
         top_edges=args.top_edges,
     )
 
-    with index_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["subjectID", "network", "topology"])
-        writer.writerow([args.subject_id, network_name, topology_path.name])
+    if append_to_index:
+        append_index_row(index_path, args.subject_id, network_name, topology_path.name)
 
     return {
         "index": index_path,

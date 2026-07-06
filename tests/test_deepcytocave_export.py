@@ -13,10 +13,18 @@ EXPORTER = REPO_ROOT / "exporters" / "deepcytocave" / "export_deepcytocave_case.
 VALIDATOR = REPO_ROOT / "exporters" / "deepcytocave" / "validate_deepcytocave_export.py"
 
 
-def run_export(tmp_path: Path, top_edges: int = 1) -> Path:
-    run_dir = tmp_path / "run"
-    shutil.copytree(FIXTURE, run_dir)
-    out_dir = tmp_path / "deepcytocave_exports" / "UPENN_GBM"
+def run_export(
+    tmp_path: Path,
+    top_edges: int = 1,
+    dataset_name: str = "UPENN_GBM",
+    subject_id: str = "UPENN-GBM-MINI_11",
+    out_dir: Path | None = None,
+) -> Path:
+    run_dir = tmp_path / f"run_{subject_id}"
+    if not run_dir.exists():
+        shutil.copytree(FIXTURE, run_dir)
+    if out_dir is None:
+        out_dir = tmp_path / "deepcytocave_exports" / "UPENN_GBM"
     subprocess.run(
         [
             sys.executable,
@@ -32,9 +40,9 @@ def run_export(tmp_path: Path, top_edges: int = 1) -> Path:
             "--top-edges",
             str(top_edges),
             "--dataset-name",
-            "UPENN_GBM",
+            dataset_name,
             "--subject-id",
-            "UPENN-GBM-MINI_11",
+            subject_id,
             "--lut-name",
             "upenn_gbm",
             "--out-dir",
@@ -76,6 +84,63 @@ def test_exporter_creates_deepcytocave_files(tmp_path: Path) -> None:
         check=True,
         cwd=REPO_ROOT,
     )
+
+
+def test_exporter_appends_index_rows_for_new_subjects_in_same_dataset(tmp_path: Path) -> None:
+    out_dir = run_export(tmp_path)
+    run_export(tmp_path, subject_id="UPENN-GBM-MINI_12", out_dir=out_dir)
+
+    rows = read_rows(out_dir / "data" / "UPENN_GBM" / "index.txt")
+
+    assert rows == [
+        ["subjectID", "network", "topology"],
+        ["UPENN-GBM-MINI_11", "UPENN-GBM-MINI_11_edges.csv", "UPENN-GBM-MINI_11_topology.csv"],
+        ["UPENN-GBM-MINI_12", "UPENN-GBM-MINI_12_edges.csv", "UPENN-GBM-MINI_12_topology.csv"],
+    ]
+
+
+def test_exporter_keeps_existing_dataset_index_when_dataset_name_changes(tmp_path: Path) -> None:
+    out_dir = run_export(tmp_path)
+    run_export(
+        tmp_path,
+        dataset_name="UPENN_GBM_ALT",
+        subject_id="UPENN-GBM-MINI_12",
+        out_dir=out_dir,
+    )
+
+    original_rows = read_rows(out_dir / "data" / "UPENN_GBM" / "index.txt")
+    alt_rows = read_rows(out_dir / "data" / "UPENN_GBM_ALT" / "index.txt")
+
+    assert original_rows == [
+        ["subjectID", "network", "topology"],
+        ["UPENN-GBM-MINI_11", "UPENN-GBM-MINI_11_edges.csv", "UPENN-GBM-MINI_11_topology.csv"],
+    ]
+    assert alt_rows == [
+        ["subjectID", "network", "topology"],
+        ["UPENN-GBM-MINI_12", "UPENN-GBM-MINI_12_edges.csv", "UPENN-GBM-MINI_12_topology.csv"],
+    ]
+
+
+def test_exporter_rejects_conflicting_subject_id_before_rewriting_files(tmp_path: Path) -> None:
+    out_dir = run_export(tmp_path)
+    dataset_dir = out_dir / "data" / "UPENN_GBM"
+    index_path = dataset_dir / "index.txt"
+    topology_path = dataset_dir / "UPENN-GBM-MINI_11_topology.csv"
+    sentinel = "do not rewrite\n"
+    topology_path.write_text(sentinel)
+    with index_path.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["subjectID", "network", "topology"])
+        writer.writerow(["UPENN-GBM-MINI_11", "other_edges.csv", "other_topology.csv"])
+
+    try:
+        run_export(tmp_path, out_dir=out_dir)
+    except subprocess.CalledProcessError as exc:
+        assert exc.returncode != 0
+    else:
+        raise AssertionError("export should fail for conflicting subjectID in index.txt")
+
+    assert topology_path.read_text() == sentinel
 
 
 def test_cluster_ids_are_remapped_to_one_based(tmp_path: Path) -> None:

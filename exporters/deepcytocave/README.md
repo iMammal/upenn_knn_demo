@@ -32,6 +32,14 @@ deepcytocave_exports/UPENN_GBM/
     LookupTable_upenn_gbm.csv
 ```
 
+Reusing an existing `--out-dir` with a different `--dataset-name` writes a
+separate `data/<dataset-name>/index.txt` and leaves other dataset folders'
+indexes unchanged. Reusing the same dataset folder with a new `--subject-id`
+appends a row to that dataset's `index.txt`. If the subject ID already exists
+with different network/topology filenames, the exporter fails before rewriting
+that subject's files; re-exporting the same subject with the same filenames
+refreshes the files without duplicating the index row.
+
 The topology file uses DeepCytoCave's manually interpreted header pattern:
 
 ```csv
