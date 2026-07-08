@@ -87,6 +87,29 @@ def run_export(
     return out_dir
 
 
+def copy_grouped_run(tmp_path: Path, run_name: str, case_id: str) -> Path:
+    run_dir = tmp_path / run_name
+    shutil.copytree(FIXTURE, run_dir)
+
+    metrics_path = run_dir / "metrics.json"
+    metrics = json.loads(metrics_path.read_text())
+    metrics["case_id"] = case_id
+    metrics_path.write_text(json.dumps(metrics, indent=2, sort_keys=True))
+    return run_dir
+
+
+def duplicate_edge_file(run_dir: Path, edge_file: str) -> None:
+    shutil.copyfile(run_dir / "edges_k20.csv", run_dir / edge_file)
+
+
+def write_grouped_manifest(manifest_path: Path, rows: list[dict[str, object]]) -> Path:
+    with manifest_path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=["run_dir", "cluster_file", "edge_file", "k"])
+        writer.writeheader()
+        writer.writerows(rows)
+    return manifest_path
+
+
 def read_rows(path: Path, delimiter: str = ",") -> list[list[str]]:
     with path.open(newline="") as handle:
         return list(csv.reader(handle, delimiter=delimiter))
@@ -126,23 +149,22 @@ def test_exporter_creates_deepcytocave_files(tmp_path: Path) -> None:
 
 
 def test_exporter_appends_index_rows_for_new_subjects_in_same_dataset(tmp_path: Path) -> None:
-    def test_exporter_appends_index_rows_for_new_subjects_in_same_dataset(tmp_path: Path) -> None:
-        out_dir = run_export(tmp_path, label_mode="global", append_dataset=True)
-        run_export(
-            tmp_path,
-            subject_id="UPENN-GBM-MINI_12",
-            out_dir=out_dir,
-            label_mode="global",
-            append_dataset=True,
-        )
+    out_dir = run_export(tmp_path, label_mode="global", append_dataset=True)
+    run_export(
+        tmp_path,
+        subject_id="UPENN-GBM-MINI_12",
+        out_dir=out_dir,
+        label_mode="global",
+        append_dataset=True,
+    )
 
-        rows = read_rows(out_dir / "data" / "UPENN_GBM" / "index.txt")
+    rows = read_rows(out_dir / "data" / "UPENN_GBM" / "index.txt")
 
-        assert rows == [
-            ["subjectID", "network", "topology"],
-            ["UPENN-GBM-MINI_11", "UPENN-GBM-MINI_11_edges.csv", "UPENN-GBM-MINI_11_topology.csv"],
-            ["UPENN-GBM-MINI_12", "UPENN-GBM-MINI_12_edges.csv", "UPENN-GBM-MINI_12_topology.csv"],
-        ]
+    assert rows == [
+        ["subjectID", "network", "topology"],
+        ["UPENN-GBM-MINI_11", "UPENN-GBM-MINI_11_edges.csv", "UPENN-GBM-MINI_11_topology.csv"],
+        ["UPENN-GBM-MINI_12", "UPENN-GBM-MINI_12_edges.csv", "UPENN-GBM-MINI_12_topology.csv"],
+    ]
 
 
 def test_exporter_keeps_existing_dataset_index_when_dataset_name_changes(tmp_path: Path) -> None:
@@ -198,6 +220,213 @@ def test_global_mode_merges_two_subjects_into_one_dataset(tmp_path: Path) -> Non
     assert [int(row["label"]) for row in lut_rows] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert namespace["namespaces"]["UPENN-GBM-MINI_11::n64000_s0_k20_c64"]["label_base"] == 0
     assert namespace["namespaces"]["UPENN-GBM-MINI_12::n64000_s1_k20_c64"]["label_base"] == 4
+
+
+def test_grouped_export_supports_multiple_k_values_for_one_node_set(tmp_path: Path) -> None:
+    grouped_root = tmp_path / "grouped"
+    run_20 = copy_grouped_run(grouped_root, "UPENN-GBM-MINI_11_n64000_s0_k20_cuda", "UPENN-GBM-MINI_11")
+    run_40 = copy_grouped_run(grouped_root, "UPENN-GBM-MINI_11_n64000_s0_k40_cuda", "UPENN-GBM-MINI_11")
+    run_80 = copy_grouped_run(grouped_root, "UPENN-GBM-MINI_11_n64000_s0_k80_cuda", "UPENN-GBM-MINI_11")
+    duplicate_edge_file(run_40, "edges_k40.csv")
+    duplicate_edge_file(run_80, "edges_k80.csv")
+
+    manifest = write_grouped_manifest(
+        grouped_root / "runs.csv",
+        [
+            {
+                "run_dir": run_20.relative_to(grouped_root).as_posix(),
+                "cluster_file": "modules_kmeans_c64_s0.csv",
+                "edge_file": "edges_k20.csv",
+                "k": 20,
+            },
+            {
+                "run_dir": run_40.relative_to(grouped_root).as_posix(),
+                "cluster_file": "modules_kmeans_c64_s0.csv",
+                "edge_file": "edges_k40.csv",
+                "k": 40,
+            },
+            {
+                "run_dir": run_80.relative_to(grouped_root).as_posix(),
+                "cluster_file": "modules_kmeans_c64_s0.csv",
+                "edge_file": "edges_k80.csv",
+                "k": 80,
+            },
+        ],
+    )
+
+    out_dir = tmp_path / "deepcytocave_exports" / "UPENN_GBM_GROUPED"
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXPORTER),
+            "--multi-k",
+            "--k-manifest",
+            str(manifest),
+            "--edge-mode",
+            "top_per_node",
+            "--top-edges",
+            "5",
+            "--dataset-name",
+            "UPENN_GBM_GROUPED",
+            "--lut-name",
+            "upenn_gbm_grouped",
+            "--out-dir",
+            str(out_dir),
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+    )
+
+    dataset_dir = out_dir / "data" / "UPENN_GBM_GROUPED"
+    index_rows = read_rows(dataset_dir / "index.txt")
+    topology_rows = read_rows(dataset_dir / "UPENN-GBM-MINI_11__n4_s0_topology.csv")
+    fieldnames, lut_rows = read_dict_rows(out_dir / "data" / "LookupTable_upenn_gbm_grouped.csv", delimiter=";")
+    namespace = json.loads((dataset_dir / "label_namespace.json").read_text())
+    metadata = json.loads((dataset_dir / "UPENN-GBM-MINI_11__n4_s0_metadata.json").read_text())
+
+    assert index_rows == [
+        ["subjectID", "network", "topology"],
+        [
+            "UPENN-GBM-MINI_11__n4_s0_k20",
+            "UPENN-GBM-MINI_11__n4_s0_k20_edges.csv",
+            "UPENN-GBM-MINI_11__n4_s0_topology.csv",
+        ],
+        [
+            "UPENN-GBM-MINI_11__n4_s0_k40",
+            "UPENN-GBM-MINI_11__n4_s0_k40_edges.csv",
+            "UPENN-GBM-MINI_11__n4_s0_topology.csv",
+        ],
+        [
+            "UPENN-GBM-MINI_11__n4_s0_k80",
+            "UPENN-GBM-MINI_11__n4_s0_k80_edges.csv",
+            "UPENN-GBM-MINI_11__n4_s0_topology.csv",
+        ],
+    ]
+    assert topology_rows[0] == [
+        "label",
+        "MRI",
+        "",
+        "",
+        "KMeans_k20_c64_s0_Clustering",
+        "KMeans_k40_c64_s0_Clustering",
+        "KMeans_k80_c64_s0_Clustering",
+    ]
+    assert [row[4:] for row in topology_rows[1:]] == [
+        ["1", "1", "1"],
+        ["2", "2", "2"],
+        ["1", "1", "1"],
+        ["2", "2", "2"],
+    ]
+    assert {"node_set_id", "degree_export_k20", "degree_export_k40", "degree_export_k80"}.issubset(fieldnames)
+    assert "subject_id" not in fieldnames
+    assert [int(row["label"]) for row in lut_rows] == [1, 2, 3, 4]
+    assert namespace["version"] == 2
+    assert namespace["next_label_base"] == 4
+    assert namespace["namespaces"]["UPENN-GBM-MINI_11__n4_s0"]["available_k_values"] == [20, 40, 80]
+    assert metadata["available_k_values"] == [20, 40, 80]
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(VALIDATOR),
+            "--export-dir",
+            str(out_dir),
+            "--dataset-name",
+            "UPENN_GBM_GROUPED",
+            "--lut-name",
+            "upenn_gbm_grouped",
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+    )
+
+
+def test_grouped_export_can_include_multiple_node_sets_when_allowed(tmp_path: Path) -> None:
+    grouped_root = tmp_path / "grouped_multi_case"
+    run_11 = copy_grouped_run(grouped_root, "UPENN-GBM-MINI_11_n64000_s0_k20_cuda", "UPENN-GBM-MINI_11")
+    run_12 = copy_grouped_run(grouped_root, "UPENN-GBM-MINI_12_n64000_s0_k20_cuda", "UPENN-GBM-MINI_12")
+
+    manifest = write_grouped_manifest(
+        grouped_root / "runs.csv",
+        [
+            {
+                "run_dir": run_11.relative_to(grouped_root).as_posix(),
+                "cluster_file": "modules_kmeans_c64_s0.csv",
+                "edge_file": "edges_k20.csv",
+                "k": 20,
+            },
+            {
+                "run_dir": run_12.relative_to(grouped_root).as_posix(),
+                "cluster_file": "modules_kmeans_c64_s0.csv",
+                "edge_file": "edges_k20.csv",
+                "k": 20,
+            },
+        ],
+    )
+
+    out_dir = tmp_path / "deepcytocave_exports" / "UPENN_GBM_MULTI_CASE"
+    subprocess.run(
+        [
+            sys.executable,
+            str(EXPORTER),
+            "--multi-k",
+            "--k-manifest",
+            str(manifest),
+            "--allow-distinct-node-sets",
+            "--edge-mode",
+            "top_per_node",
+            "--top-edges",
+            "5",
+            "--dataset-name",
+            "UPENN_GBM_MULTI_CASE",
+            "--lut-name",
+            "upenn_gbm_multi_case",
+            "--out-dir",
+            str(out_dir),
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+    )
+
+    dataset_dir = out_dir / "data" / "UPENN_GBM_MULTI_CASE"
+    index_rows = read_rows(dataset_dir / "index.txt")
+    fieldnames, lut_rows = read_dict_rows(out_dir / "data" / "LookupTable_upenn_gbm_multi_case.csv", delimiter=";")
+    namespace = json.loads((dataset_dir / "label_namespace.json").read_text())
+
+    assert index_rows == [
+        ["subjectID", "network", "topology"],
+        [
+            "UPENN-GBM-MINI_11__n4_s0_k20",
+            "UPENN-GBM-MINI_11__n4_s0_k20_edges.csv",
+            "UPENN-GBM-MINI_11__n4_s0_topology.csv",
+        ],
+        [
+            "UPENN-GBM-MINI_12__n4_s0_k20",
+            "UPENN-GBM-MINI_12__n4_s0_k20_edges.csv",
+            "UPENN-GBM-MINI_12__n4_s0_topology.csv",
+        ],
+    ]
+    assert [int(row["label"]) for row in lut_rows] == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert namespace["version"] == 2
+    assert namespace["next_label_base"] == 8
+    assert namespace["namespaces"]["UPENN-GBM-MINI_11__n4_s0"]["label_base"] == 0
+    assert namespace["namespaces"]["UPENN-GBM-MINI_12__n4_s0"]["label_base"] == 4
+    assert {"node_set_id", "degree_export_k20"}.issubset(fieldnames)
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(VALIDATOR),
+            "--export-dir",
+            str(out_dir),
+            "--dataset-name",
+            "UPENN_GBM_MULTI_CASE",
+            "--lut-name",
+            "upenn_gbm_multi_case",
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+    )
 
 
 def test_run_id_is_inferred_when_missing(tmp_path: Path) -> None:

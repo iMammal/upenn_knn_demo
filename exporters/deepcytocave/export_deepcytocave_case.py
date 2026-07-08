@@ -1543,7 +1543,11 @@ def export_case(args: argparse.Namespace) -> dict[str, Path]:
 
 
 def main() -> int:
-    paths = export_case(parse_args())
+    args = parse_args()
+    if args.group_by_node_set:
+        paths = export_grouped_node_sets(args)
+    else:
+        paths = export_case(args)
     print(json.dumps({key: str(value) for key, value in paths.items()}, indent=2))
     return 0
 

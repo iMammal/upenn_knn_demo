@@ -100,32 +100,39 @@ def validate_topology(path: Path, errors: list[str]) -> tuple[list[str], list[in
         errors.append("topology must include UPENNModuleClustering or another Clustering column")
         cluster_idx = None
     else:
-        cluster_idx = cluster_indices[0]
-        cluster_name = header[cluster_idx]
-        if cluster_name != "UPENNModuleClustering" and "Clustering" not in cluster_name:
-            errors.append("cluster column must be UPENNModuleClustering or contain Clustering")
+        for cluster_idx in cluster_indices:
+            cluster_name = header[cluster_idx]
+            if cluster_name != "UPENNModuleClustering" and "Clustering" not in cluster_name:
+                errors.append("cluster column must be UPENNModuleClustering or contain Clustering")
 
     labels: list[str] = []
-    clusters: list[int] = []
+    clusters_by_column: dict[int, list[int]] = {idx: [] for idx in cluster_indices}
     for row_num, row in enumerate(rows[1:], start=2):
         if not row:
             continue
         labels.append(row[0])
-        if cluster_idx is None or cluster_idx >= len(row):
-            continue
-        try:
-            clusters.append(int(row[cluster_idx]))
-        except ValueError:
-            errors.append(f"topology row {row_num} cluster ID is not an integer")
+        for cluster_idx in cluster_indices:
+            if cluster_idx >= len(row):
+                errors.append(f"topology row {row_num} is missing cluster column {header[cluster_idx]!r}")
+                continue
+            try:
+                clusters_by_column[cluster_idx].append(int(row[cluster_idx]))
+            except ValueError:
+                errors.append(f"topology row {row_num} cluster ID is not an integer")
 
     if len(labels) != len(set(labels)):
         errors.append("topology labels must be unique within each topology file")
-    if clusters:
-        unique = sorted(set(clusters))
+    for cluster_idx, cluster_values in clusters_by_column.items():
+        if not cluster_values:
+            continue
+        unique = sorted(set(cluster_values))
         expected = list(range(1, max(unique) + 1))
         if unique != expected:
-            errors.append("cluster IDs must be positive 1-based integers contiguous in 1..K")
-    return labels, clusters
+            errors.append(
+                f"cluster IDs in {header[cluster_idx]!r} must be positive 1-based integers contiguous in 1..K"
+            )
+    first_clusters = clusters_by_column.get(cluster_indices[0], []) if cluster_indices else []
+    return labels, first_clusters
 
 
 def validate_edge_csv(path: Path, node_count: int, errors: list[str]) -> None:
@@ -179,8 +186,12 @@ def validate_label_namespace(path: Path, errors: list[str]) -> bool:
         errors.append(f"could not read label namespace: {path}: {exc}")
         return False
 
-    if not isinstance(payload, dict) or payload.get("version") != 1:
-        errors.append(f"label namespace must be a version 1 JSON object: {path}")
+    if not isinstance(payload, dict):
+        errors.append(f"label namespace must be a JSON object: {path}")
+        return False
+    version = payload.get("version")
+    if version not in {1, 2}:
+        errors.append(f"label namespace must be a version 1 or 2 JSON object: {path}")
         return False
 
     namespaces = payload.get("namespaces")
@@ -193,7 +204,11 @@ def validate_label_namespace(path: Path, errors: list[str]) -> bool:
         if not isinstance(entry, dict):
             errors.append(f"label namespace entry {key!r} must be an object")
             continue
-        required = {"subject_id", "run_id", "label_base", "node_count"}
+        required = {"label_base", "node_count"}
+        if version == 1:
+            required |= {"subject_id", "run_id"}
+        else:
+            required |= {"case_id", "seed", "node_hash", "available_k_values"}
         missing = required - set(entry)
         if missing:
             errors.append(
@@ -206,6 +221,18 @@ def validate_label_namespace(path: Path, errors: list[str]) -> bool:
         except Exception:
             errors.append(f"label namespace entry {key!r} has non-integer label_base/node_count")
             continue
+        if version == 2:
+            available_k_values = entry.get("available_k_values")
+            if not isinstance(available_k_values, list):
+                errors.append(f"label namespace entry {key!r} available_k_values must be a list")
+                continue
+            try:
+                [int(value) for value in available_k_values]
+            except Exception:
+                errors.append(
+                    f"label namespace entry {key!r} available_k_values must contain integers"
+                )
+                continue
         ranges.append((label_base + 1, label_base + node_count, key))
 
     ranges.sort()
@@ -282,24 +309,28 @@ def validate_export(export_dir: Path, dataset_name: str | None = None, lut_name:
     index_rows = validate_index(dataset_dir, errors)
     all_labels: list[str] = []
     seen_labels: set[str] = set()
+    topology_node_counts: dict[str, int] = {}
     for row in index_rows:
         network_name = row["network"]
         topology_name = row["topology"]
 
         topology_path = dataset_dir / topology_name
-        labels, _clusters = validate_topology(topology_path, errors)
-        if namespace_exists:
-            for label in labels:
-                if label in seen_labels:
-                    errors.append(f"global label {label} appears in more than one topology")
-                seen_labels.add(label)
-        all_labels.extend(labels)
+        if topology_name not in topology_node_counts:
+            labels, _clusters = validate_topology(topology_path, errors)
+            topology_node_counts[topology_name] = len(labels)
+            if namespace_exists:
+                for label in labels:
+                    if label in seen_labels:
+                        errors.append(f"global label {label} appears in more than one topology")
+                    seen_labels.add(label)
+            all_labels.extend(labels)
+        node_count = topology_node_counts[topology_name]
 
         network_path = dataset_dir / network_name
         if network_path.suffix == ".json":
-            validate_edge_json(network_path, len(labels), errors)
+            validate_edge_json(network_path, node_count, errors)
         else:
-            validate_edge_csv(network_path, len(labels), errors)
+            validate_edge_csv(network_path, node_count, errors)
 
     _lut_by_label, is_global_schema = validate_lut(lut_path, all_labels, errors)
     if is_global_schema and not namespace_exists:
