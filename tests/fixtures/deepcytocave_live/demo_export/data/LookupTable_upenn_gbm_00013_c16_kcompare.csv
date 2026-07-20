@@ -1,0 +1,3 @@
+label;Anatomy;region_name;hemisphere;case_id;node_set_id;local_label;node_id;seg_label;x;y;z;graph_seed;node_count;node_hash;degree_export_k20;strength_export_k20;KMeans_k20_c16_s0_Clustering;degree_export_k40;strength_export_k40;KMeans_k40_c16_s0_Clustering
+1;left_module_1;node 1;left;UPENN-GBM-00013_11;UPENN-GBM-00013_11__n21760_s0;1;0;2;117;186;106;0;21760;fixture;8;7.5;1;10;12.0;1
+2;left_module_2;node 2;left;UPENN-GBM-00013_11;UPENN-GBM-00013_11__n21760_s0;2;1;2;118;186;106;0;21760;fixture;6;4.5;2;9;8.0;3

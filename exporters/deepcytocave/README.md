@@ -130,3 +130,65 @@ cluster count constant. Confounded comparisons raise typed errors unless
 `allow_confounded=True` is passed explicitly. KMeans cluster assignments are
 recorded as KMeans partitions for visualization; they are not graph
 communities or graph modules.
+
+## Constrained Planner Live CytoCave Integration
+
+The planner keeps the public plan actions stable, but maps them to the live
+CytoCave contract explicitly:
+
+- `select_variants`: local catalog resolution and controlled-comparison validation only.
+- `set_side_by_side_view`: `POST /variants/compare`.
+- `summarize_topology_differences`: local Python comparison from catalog-resolved topology/LUT CSV files.
+- `export_session`: `GET /session/state`, then `POST /export/session`.
+
+The default live base URL is `http://localhost:3273`. Override it only with
+`CYTOCAVE_BASE_URL` or `--base-url`; the client accepts localhost/127.0.0.1
+URLs only and rejects embedded credentials, arbitrary paths, and unapproved
+endpoint names.
+
+Confirm the separate CytoCave server is reachable:
+
+```powershell
+Invoke-RestMethod http://localhost:3273/session/state
+```
+
+Run non-live unit and HTTP contract tests:
+
+```powershell
+python -m pytest tests -q
+```
+
+Run the opt-in live smoke test:
+
+```powershell
+$env:CYTOCAVE_LIVE_TESTS = "1"
+python -m pytest tests/test_deepcytocave_live.py::test_live_cytocave_smoke_primary_workflow -q
+```
+
+Execute the primary live demo with explicit command-line approval:
+
+```powershell
+python scripts/run_deepcytocave_live_demo.py --approve --run-dir planner_runs/live_primary
+```
+
+Replay a saved validated plan without contacting an LLM:
+
+```powershell
+python scripts/run_deepcytocave_live_demo.py `
+  --approve `
+  --replay-only planner_runs/live_primary/plan.json `
+  --run-dir planner_runs/live_primary_replay
+```
+
+Planner-side artifacts are written under the requested run directory:
+
+- `plan.json`
+- `run_log.jsonl`
+- `comparison.csv`
+- `comparison.json`
+- `cytocave_export.json`
+- `session_export.json` for backward-compatible summary metadata
+
+CytoCave owns live visualization state and chooses its own server-side session
+export path. The planner records the returned revision, `fileName`, path, URL,
+and response timestamp, but never sends arbitrary filesystem paths to CytoCave.

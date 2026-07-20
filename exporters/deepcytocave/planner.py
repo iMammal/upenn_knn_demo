@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -31,6 +30,19 @@ from exporters.deepcytocave.catalog import (
     is_absolute_path_string,
     load_catalog,
     model_to_data,
+)
+from exporters.deepcytocave.cytocave_live import (
+    CYTOCAVE_BASE_URL_ENV_VAR,
+    DEFAULT_CYTOCAVE_BASE_URL,
+    ApprovedCytoCaveClient,
+    CytoCaveIntegrationError,
+    build_compare_request,
+    compute_topology_comparison,
+    parse_compare_response,
+    parse_export_response,
+    parse_session_state_response,
+    resolve_cytocave_comparison,
+    response_timestamp,
 )
 
 
@@ -203,42 +215,24 @@ class RestClient(Protocol):
 
 
 class ApprovedRestClient:
-    """Minimal REST client that only receives registry-approved endpoint paths."""
+    """Compatibility wrapper around the localhost-only live CytoCave client."""
 
-    def __init__(self, base_url: str, *, timeout_seconds: float = 30.0) -> None:
-        normalized = base_url.rstrip("/")
-        if not (
-            normalized.startswith("http://127.0.0.1")
-            or normalized.startswith("http://localhost")
-            or normalized.startswith("https://127.0.0.1")
-            or normalized.startswith("https://localhost")
-        ):
-            raise ValueError("DeepCytoCave REST base_url must point to localhost/127.0.0.1")
-        self.base_url = normalized
+    def __init__(self, base_url: str | None = None, *, timeout_seconds: float = 15.0) -> None:
+        self.base_url = base_url or os.environ.get(CYTOCAVE_BASE_URL_ENV_VAR, DEFAULT_CYTOCAVE_BASE_URL)
         self.timeout_seconds = timeout_seconds
+        self._client = ApprovedCytoCaveClient(self.base_url, timeout_seconds=timeout_seconds)
 
     def call(self, method: str, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if method != "POST":
-            raise EndpointExecutionError(f"unsupported REST method {method!r}")
-        if not endpoint.startswith("/") or "://" in endpoint:
-            raise EndpointExecutionError(f"endpoint must be a registry path, got {endpoint!r}")
-        request = urllib.request.Request(
-            f"{self.base_url}{endpoint}",
-            data=json.dumps(payload, sort_keys=True).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method=method,
-        )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                body = response.read().decode("utf-8")
-        except urllib.error.URLError as exc:
-            raise EndpointExecutionError(f"{method} {endpoint} failed: {exc}") from exc
-        if not body:
-            return {}
-        parsed = json.loads(body)
-        if not isinstance(parsed, dict):
-            raise EndpointExecutionError(f"{method} {endpoint} returned non-object JSON")
-        return parsed
+            if method == "GET" and endpoint == "/session/state":
+                return model_to_data(parse_session_state_response(self._client.request(method, endpoint)))
+            if method == "POST" and endpoint == "/variants/compare":
+                return model_to_data(parse_compare_response(self._client.request(method, endpoint, payload)))
+            if method == "POST" and endpoint == "/export/session":
+                return model_to_data(parse_export_response(self._client.request(method, endpoint, {})))
+        except CytoCaveIntegrationError as exc:
+            raise EndpointExecutionError(str(exc)) from exc
+        raise EndpointExecutionError(f"endpoint is not allow-listed for live integration: {method} {endpoint}")
 
 
 class FakeRestClient:
@@ -262,26 +256,26 @@ def default_action_specs() -> list[ActionSpec]:
     return [
         ActionSpec(
             name="select_variants",
-            method="POST",
-            endpoint="/api/session/variants/select",
+            method="LOCAL",
+            endpoint="catalog://variants/select",
             parameter_model=SelectVariantsParams,
         ),
         ActionSpec(
             name="set_side_by_side_view",
             method="POST",
-            endpoint="/api/session/view/side-by-side",
+            endpoint="/variants/compare",
             parameter_model=SetSideBySideViewParams,
         ),
         ActionSpec(
             name="summarize_topology_differences",
-            method="POST",
-            endpoint="/api/comparisons/topology/summary",
+            method="LOCAL",
+            endpoint="local://topology/summary",
             parameter_model=SummarizeTopologyParams,
         ),
         ActionSpec(
             name="export_session",
             method="POST",
-            endpoint="/api/session/export",
+            endpoint="/export/session",
             parameter_model=ExportSessionParams,
         ),
     ]
@@ -380,6 +374,7 @@ def execute_validated_plan(
     client: RestClient,
     run_dir: Path,
     registry: ActionRegistry | None = None,
+    cytocave_export_roots: tuple[Path, ...] = (Path("deepcytocave_exports"),),
     approved: bool = False,
     replay: bool = False,
 ) -> PlannerMetrics:
@@ -396,17 +391,58 @@ def execute_validated_plan(
 
     run_log_path = run_dir / "run_log.jsonl"
     export_payload: dict[str, Any] | None = None
+    resolved_cytocave = resolve_cytocave_comparison(
+        validated.comparison,
+        export_roots=cytocave_export_roots,
+    )
     with run_log_path.open("w", encoding="utf-8") as handle:
         for index, step in enumerate(validated.plan.steps, start=1):
             spec = registry.get(step.action)
             payload = validated.action_parameters[step.step_id]
-            response = client.call(spec.method, spec.endpoint, payload)
+            method = spec.method
+            endpoint = spec.endpoint
+            request_payload = payload
+            if step.action == "select_variants":
+                response = {
+                    "ok": True,
+                    "left_variant_id": validated.comparison.left_variant.variant_id,
+                    "right_variant_id": validated.comparison.right_variant.variant_id,
+                    "left_subject_id": resolved_cytocave.left.subject_id,
+                    "right_subject_id": resolved_cytocave.right.subject_id,
+                    "dataset_folder": resolved_cytocave.dataset_folder,
+                    "lookup_table_id": resolved_cytocave.lookup_table_id,
+                }
+            elif step.action == "set_side_by_side_view":
+                compare_request = build_compare_request(resolved_cytocave)
+                request_payload = model_to_data(compare_request)
+                response = client.call("POST", "/variants/compare", request_payload)
+                method = "POST"
+                endpoint = "/variants/compare"
+            elif step.action == "summarize_topology_differences":
+                topology_artifact = compute_topology_comparison(
+                    validated.comparison,
+                    resolved_cytocave,
+                    run_dir,
+                )
+                response = model_to_data(topology_artifact)
+            elif step.action == "export_session":
+                session_state = client.call("GET", "/session/state", {})
+                export_response = client.call("POST", "/export/session", {})
+                response = {
+                    "session_state": session_state,
+                    "export_session": export_response,
+                    "response_timestamp": response_timestamp(),
+                }
+                method = "POST"
+                endpoint = "/export/session"
+            else:  # Registry validation should make this unreachable.
+                raise EndpointExecutionError(f"unsupported action {step.action!r}")
             record = ActionResult(
                 step_id=step.step_id,
                 action=step.action,
-                method=spec.method,
-                endpoint=spec.endpoint,
-                request=payload,
+                method=method,
+                endpoint=endpoint,
+                request=request_payload,
                 response=response,
             )
             handle.write(
@@ -423,6 +459,21 @@ def execute_validated_plan(
                 + "\n"
             )
             if step.action == "export_session":
+                export_response = response["export_session"]
+                export_descriptor = export_response.get("export", {})
+                cytocave_export = {
+                    "revision": export_response.get("revision"),
+                    "fileName": export_descriptor.get("fileName"),
+                    "path": export_descriptor.get("path"),
+                    "url": export_descriptor.get("url"),
+                    "response_timestamp": response["response_timestamp"],
+                    "session_state": response["session_state"],
+                    "export_response": export_response,
+                }
+                (run_dir / "cytocave_export.json").write_text(
+                    deterministic_json(cytocave_export),
+                    encoding="utf-8",
+                )
                 export_payload = {
                     "plan_schema_version": validated.plan.schema_version,
                     "goal": validated.plan.goal,
@@ -433,7 +484,7 @@ def execute_validated_plan(
                         "right_variant_id": validated.comparison.right_variant.variant_id,
                         "confounds": validated.comparison.confounds,
                     },
-                    "export_endpoint_response": response,
+                    "cytocave_export": cytocave_export,
                     "action_sequence": [plan_step.action for plan_step in validated.plan.steps],
                 }
 
@@ -461,6 +512,7 @@ def replay_plan(
     run_dir: Path,
     registry: ActionRegistry | None = None,
     context: ValidationContext | None = None,
+    cytocave_export_roots: tuple[Path, ...] = (Path("deepcytocave_exports"),),
     approved: bool = True,
 ) -> PlannerMetrics:
     plan = parse_plan_json(plan_path.read_text(encoding="utf-8"))
@@ -470,6 +522,7 @@ def replay_plan(
         client=client,
         run_dir=run_dir,
         registry=registry,
+        cytocave_export_roots=cytocave_export_roots,
         approved=approved,
         replay=True,
     )
@@ -545,7 +598,7 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
                     "right_variant_id": right_id,
                     "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta",
                 },
-                rationale="Ask the approved endpoint for deterministic topology-difference summary.",
+                rationale="Compute a deterministic local topology-difference summary from catalog-resolved files.",
             ),
             PlanStep(
                 step_id="export_results",

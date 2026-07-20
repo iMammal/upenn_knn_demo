@@ -43,7 +43,7 @@
         "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16",
         "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta"
       },
-      "rationale": "Ask the approved endpoint for deterministic topology-difference summary.",
+      "rationale": "Compute a deterministic local topology-difference summary from catalog-resolved files.",
       "step_id": "summarize_topology"
     },
     {
