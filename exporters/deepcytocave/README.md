@@ -87,3 +87,46 @@ python exporters/deepcytocave/validate_deepcytocave_export.py \
 `--write-sparse-json` additionally writes a mathjs `SparseMatrix.toJSON()` shape
 and points `index.txt` to the JSON network file. The headerless CSV edge triples
 are still written for inspection and fallback.
+
+## Dataset Catalog and Controlled Comparisons
+
+Build a deterministic catalog for the precomputed graph corpus:
+
+```bash
+python exporters/deepcytocave/build_catalog.py \
+  --corpus-root outputs \
+  --output catalog.json
+```
+
+Use the catalog API for controlled scientific comparisons:
+
+```python
+from pathlib import Path
+
+from exporters.deepcytocave.catalog import load_catalog
+
+catalog = load_catalog(Path("catalog.json"))
+catalog.list_cases()
+catalog.list_variants("UPENN-GBM-00013_11")
+
+comparison = catalog.find_matched_comparison(
+    "UPENN-GBM-00013_11",
+    "knn_k",
+    20,
+    40,
+    {
+        "node_count": 21760,
+        "requested_max_nodes": 64000,
+        "seed": 0,
+        "kmeans_cluster_count": 16,
+    },
+)
+```
+
+The catalog treats case ID, actual node count, requested sample cap, random
+seed, KNN `k`, and KMeans cluster count as distinct experimental variables.
+Controlled KNN comparisons hold case, node count/sample, seed, and KMeans
+cluster count constant. Confounded comparisons raise typed errors unless
+`allow_confounded=True` is passed explicitly. KMeans cluster assignments are
+recorded as KMeans partitions for visualization; they are not graph
+communities or graph modules.

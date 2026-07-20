@@ -39,3 +39,4 @@ module_metrics_kmeans_*.json
 .vscode/
 .idea/
 /notes/
+/catalog.json
