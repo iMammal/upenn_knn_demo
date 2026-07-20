@@ -25,6 +25,8 @@ conda-envs/
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+.pytest_tmp*/
 
 # Large generated CSVs
 edges_*.csv

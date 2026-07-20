@@ -192,3 +192,98 @@ Planner-side artifacts are written under the requested run directory:
 CytoCave owns live visualization state and chooses its own server-side session
 export path. The planner records the returned revision, `fileName`, path, URL,
 and response timestamp, but never sends arbitrary filesystem paths to CytoCave.
+
+## Jupyter AI Plan Proposals
+
+`exporters.deepcytocave.jupyter_ai_adapter` is a proposal-only bridge between
+Jupyter AI/Ollama and the constrained planner. Jupyter AI owns conversational
+model invocation; the adapter builds the existing planner prompt, invokes a
+narrow model-provider interface, normalizes raw model text, parses the existing
+`Plan` model, and can call the existing `validate_plan` entry point. It never
+approves or executes a plan and never calls CytoCave.
+
+The adapter itself uses only the Python standard library for local Ollama HTTP
+calls. Install notebook-facing tools separately when needed:
+
+```powershell
+pip install jupyter-ai jupyter-ai-magics
+```
+
+Local model defaults:
+
+- `DEEPCYTOCAVE_MODEL=ollama:deepseek-r1:14b`
+- `OLLAMA_HOST=http://127.0.0.1:11434`
+
+Only `localhost` and `127.0.0.1` model hosts are accepted by default; embedded
+credentials, URL paths, queries, fragments, and remote hosts are rejected.
+
+Adapter usage:
+
+```python
+from exporters.deepcytocave.catalog import load_catalog
+from exporters.deepcytocave.jupyter_ai_adapter import JupyterAIPlannerAdapter
+from exporters.deepcytocave.planner import PRIMARY_PROMPT
+
+catalog = load_catalog("catalog.json")
+catalog_context = {
+    "case_id": "UPENN-GBM-00013",
+    "available_variants": [
+        v.variant_id for v in catalog.list_variants("UPENN-GBM-00013")
+        if v.parameters.seed == 0 and v.parameters.kmeans_cluster_count == 16
+    ],
+}
+
+adapter = JupyterAIPlannerAdapter()
+proposal = adapter.generate_proposal(
+    PRIMARY_PROMPT,
+    catalog=catalog,
+    catalog_context=catalog_context,
+    session_state={"selected_variant_ids": [], "approved": False},
+)
+print(proposal.plan.to_json())
+print(proposal.validation.metrics)
+```
+
+Execution remains a separate, explicit step:
+
+```python
+from exporters.deepcytocave.planner import ApprovedRestClient, execute_validated_plan
+
+approved = True  # set only after reviewing proposal.plan
+execute_validated_plan(
+    proposal.validation,
+    client=ApprovedRestClient(),
+    run_dir="planner_runs/notebook_primary",
+    approved=approved,
+)
+```
+
+Replay reads the saved `plan.json`, validates again, and does not contact the
+model:
+
+```python
+from exporters.deepcytocave.planner import ApprovedRestClient, replay_plan
+
+replay_plan(
+    "planner_runs/notebook_primary/plan.json",
+    catalog,
+    client=ApprovedRestClient(),
+    run_dir="planner_runs/notebook_primary_replay",
+)
+```
+
+Run ordinary adapter tests without external services:
+
+```powershell
+python -m pytest tests/test_jupyter_ai_adapter.py -q
+```
+
+Run the optional local model smoke test:
+
+```powershell
+$env:DEEPCYTOCAVE_MODEL_TESTS = "1"
+python -m pytest tests/test_jupyter_ai_adapter.py::test_optional_ollama_model_smoke_returns_typed_plan -q
+```
+
+The model smoke test contacts Ollama only. It does not execute the plan and does
+not contact CytoCave.
