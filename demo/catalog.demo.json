@@ -1,0 +1,144 @@
+{
+  "corpus_root": "outputs",
+  "experimental_parameters": [
+    "case_id",
+    "kmeans_cluster_count",
+    "knn_k",
+    "node_count",
+    "requested_max_nodes",
+    "seed"
+  ],
+  "schema_version": "0.1",
+  "variants": [
+    {
+      "cluster_assignment_semantics": "kmeans_cluster_assignments_not_graph_communities",
+      "edge_count": 1280000,
+      "k_effective": 20,
+      "k_requested": 20,
+      "kmeans_seed": 0,
+      "parameters": {
+        "case_id": "UPENN-GBM-00002_11",
+        "kmeans_cluster_count": 16,
+        "knn_k": 20,
+        "node_count": 64000,
+        "requested_max_nodes": 64000,
+        "seed": 0
+      },
+      "paths": {
+        "case_dir": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11",
+        "cluster_file": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11/modules_kmeans_c16_s0.csv",
+        "edges_file": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11/edges_k20.csv",
+        "metrics_file": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11/metrics.json",
+        "module_metrics_file": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11/module_metrics_kmeans_c16_s0.json",
+        "nodes_file": "UPENN-GBM-00002_11_n64000_s0_k20_cuda/UPENN-GBM-00002_11/nodes.csv",
+        "run_dir": "UPENN-GBM-00002_11_n64000_s0_k20_cuda"
+      },
+      "status": "ok",
+      "variant_id": "UPENN-GBM-00002_11__n64000__max64000__s0__k20__c16"
+    },
+    {
+      "cluster_assignment_semantics": "kmeans_cluster_assignments_not_graph_communities",
+      "edge_count": 1280000,
+      "k_effective": 20,
+      "k_requested": 20,
+      "kmeans_seed": 0,
+      "parameters": {
+        "case_id": "UPENN-GBM-00006_11",
+        "kmeans_cluster_count": 16,
+        "knn_k": 20,
+        "node_count": 64000,
+        "requested_max_nodes": 64000,
+        "seed": 0
+      },
+      "paths": {
+        "case_dir": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11",
+        "cluster_file": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11/modules_kmeans_c16_s0.csv",
+        "edges_file": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11/edges_k20.csv",
+        "metrics_file": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11/metrics.json",
+        "module_metrics_file": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11/module_metrics_kmeans_c16_s0.json",
+        "nodes_file": "UPENN-GBM-00006_11_n64000_s0_k20_cuda/UPENN-GBM-00006_11/nodes.csv",
+        "run_dir": "UPENN-GBM-00006_11_n64000_s0_k20_cuda"
+      },
+      "status": "ok",
+      "variant_id": "UPENN-GBM-00006_11__n64000__max64000__s0__k20__c16"
+    },
+    {
+      "cluster_assignment_semantics": "kmeans_cluster_assignments_not_graph_communities",
+      "edge_count": 1280000,
+      "k_effective": 20,
+      "k_requested": 20,
+      "kmeans_seed": 0,
+      "parameters": {
+        "case_id": "UPENN-GBM-00009_11",
+        "kmeans_cluster_count": 16,
+        "knn_k": 20,
+        "node_count": 64000,
+        "requested_max_nodes": 64000,
+        "seed": 0
+      },
+      "paths": {
+        "case_dir": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11",
+        "cluster_file": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11/modules_kmeans_c16_s0.csv",
+        "edges_file": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11/edges_k20.csv",
+        "metrics_file": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11/metrics.json",
+        "module_metrics_file": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11/module_metrics_kmeans_c16_s0.json",
+        "nodes_file": "UPENN-GBM-00009_11_n64000_s0_k20_cuda/UPENN-GBM-00009_11/nodes.csv",
+        "run_dir": "UPENN-GBM-00009_11_n64000_s0_k20_cuda"
+      },
+      "status": "ok",
+      "variant_id": "UPENN-GBM-00009_11__n64000__max64000__s0__k20__c16"
+    },
+    {
+      "cluster_assignment_semantics": "kmeans_cluster_assignments_not_graph_communities",
+      "edge_count": 435200,
+      "k_effective": 20,
+      "k_requested": 20,
+      "kmeans_seed": 0,
+      "parameters": {
+        "case_id": "UPENN-GBM-00013_11",
+        "kmeans_cluster_count": 16,
+        "knn_k": 20,
+        "node_count": 21760,
+        "requested_max_nodes": 64000,
+        "seed": 0
+      },
+      "paths": {
+        "case_dir": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11",
+        "cluster_file": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11/modules_kmeans_c16_s0.csv",
+        "edges_file": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11/edges_k20.csv",
+        "metrics_file": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11/metrics.json",
+        "module_metrics_file": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11/module_metrics_kmeans_c16_s0.json",
+        "nodes_file": "UPENN-GBM-00013_11_n64000_s0_k20_cuda/UPENN-GBM-00013_11/nodes.csv",
+        "run_dir": "UPENN-GBM-00013_11_n64000_s0_k20_cuda"
+      },
+      "status": "ok",
+      "variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16"
+    },
+    {
+      "cluster_assignment_semantics": "kmeans_cluster_assignments_not_graph_communities",
+      "edge_count": 870400,
+      "k_effective": 40,
+      "k_requested": 40,
+      "kmeans_seed": 0,
+      "parameters": {
+        "case_id": "UPENN-GBM-00013_11",
+        "kmeans_cluster_count": 16,
+        "knn_k": 40,
+        "node_count": 21760,
+        "requested_max_nodes": 64000,
+        "seed": 0
+      },
+      "paths": {
+        "case_dir": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11",
+        "cluster_file": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11/modules_kmeans_c16_s0.csv",
+        "edges_file": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11/edges_k40.csv",
+        "metrics_file": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11/metrics.json",
+        "module_metrics_file": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11/module_metrics_kmeans_c16_s0.json",
+        "nodes_file": "UPENN-GBM-00013_11_n64000_s0_k40_cuda/UPENN-GBM-00013_11/nodes.csv",
+        "run_dir": "UPENN-GBM-00013_11_n64000_s0_k40_cuda"
+      },
+      "status": "ok",
+      "variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16"
+    }
+  ]
+}

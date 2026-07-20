@@ -1,0 +1,641 @@
+{
+  "$defs": {
+    "Catalog": {
+      "additionalProperties": false,
+      "description": "Top-level portable catalog contract.",
+      "properties": {
+        "corpus_root": {
+          "default": "outputs",
+          "description": "Portable corpus root used to resolve relative artifact paths. Serialized catalogs must not store machine-specific absolute paths.",
+          "title": "Corpus Root",
+          "type": "string"
+        },
+        "experimental_parameters": {
+          "description": "Experimental variables that controlled comparisons reason over.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Experimental Parameters",
+          "type": "array"
+        },
+        "schema_version": {
+          "default": "0.1",
+          "description": "Catalog schema version. Version 0.1 is the initial frozen public contract.",
+          "title": "Schema Version",
+          "type": "string"
+        },
+        "variants": {
+          "description": "Deterministically sorted variant records.",
+          "items": {
+            "$ref": "#/$defs/VariantRecord"
+          },
+          "title": "Variants",
+          "type": "array"
+        }
+      },
+      "title": "Catalog",
+      "type": "object"
+    },
+    "ClusterSummary": {
+      "additionalProperties": false,
+      "description": "Public summary contract for one cluster assignment artifact.",
+      "properties": {
+        "case_id": {
+          "description": "Resolved UPENN-GBM case ID.",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "cluster_assignment_semantics": {
+          "default": "kmeans_cluster_assignments_not_graph_communities",
+          "description": "KMeans assignments are not graph communities/modules.",
+          "title": "Cluster Assignment Semantics",
+          "type": "string"
+        },
+        "kmeans_cluster_count": {
+          "description": "Requested KMeans cluster count.",
+          "minimum": 1,
+          "title": "Kmeans Cluster Count",
+          "type": "integer"
+        },
+        "kmeans_seed": {
+          "description": "KMeans seed parsed from the artifact filename.",
+          "minimum": 0,
+          "title": "Kmeans Seed",
+          "type": "integer"
+        },
+        "module_size_entropy": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Cluster-size entropy reported by module metrics, when available.",
+          "title": "Module Size Entropy"
+        },
+        "module_size_max": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Maximum cluster size reported by module metrics, when available.",
+          "title": "Module Size Max"
+        },
+        "module_size_min": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Minimum cluster size reported by module metrics, when available.",
+          "title": "Module Size Min"
+        },
+        "n_modules_nonempty": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of nonempty KMeans clusters reported by module metrics, when available.",
+          "title": "N Modules Nonempty"
+        },
+        "n_nodes": {
+          "description": "Number of nodes assigned to clusters.",
+          "minimum": 1,
+          "title": "N Nodes",
+          "type": "integer"
+        },
+        "source_module_metrics_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Relative module metrics JSON path, when available.",
+          "title": "Source Module Metrics File"
+        },
+        "variant_id": {
+          "description": "VariantRecord.variant_id for this cluster artifact.",
+          "title": "Variant Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "variant_id",
+        "case_id",
+        "kmeans_cluster_count",
+        "kmeans_seed",
+        "n_nodes"
+      ],
+      "title": "ClusterSummary",
+      "type": "object"
+    },
+    "ComparisonRequest": {
+      "additionalProperties": false,
+      "description": "Public request contract for finding a controlled comparison.",
+      "properties": {
+        "allow_confounded": {
+          "default": false,
+          "description": "When false, reject comparisons that change variables other than differing_parameter.",
+          "title": "Allow Confounded",
+          "type": "boolean"
+        },
+        "case_id": {
+          "description": "Case ID to compare. Base IDs such as UPENN-GBM-00013 may resolve to UPENN-GBM-00013_11.",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "differing_parameter": {
+          "description": "The single experimental parameter intended to differ, for example knn_k.",
+          "title": "Differing Parameter",
+          "type": "string"
+        },
+        "fixed_parameters": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "description": "Experimental variables that must be held constant. For KNN k comparisons, case, node_count, requested_max_nodes, seed, and kmeans_cluster_count should be fixed.",
+          "title": "Fixed Parameters",
+          "type": "object"
+        },
+        "left_value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Value of differing_parameter on the left side.",
+          "title": "Left Value"
+        },
+        "right_value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Value of differing_parameter on the right side.",
+          "title": "Right Value"
+        }
+      },
+      "required": [
+        "case_id",
+        "differing_parameter",
+        "left_value",
+        "right_value"
+      ],
+      "title": "ComparisonRequest",
+      "type": "object"
+    },
+    "ComparisonResult": {
+      "additionalProperties": false,
+      "description": "Public result contract for a matched comparison.",
+      "properties": {
+        "case_id": {
+          "description": "Resolved catalog case ID used for matching.",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "confounds": {
+          "additionalProperties": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              {
+                "anyOf": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              }
+            ],
+            "type": "array"
+          },
+          "description": "Parameters that also changed. Empty for controlled comparisons.",
+          "title": "Confounds",
+          "type": "object"
+        },
+        "differing_parameter": {
+          "description": "The single requested differing parameter.",
+          "title": "Differing Parameter",
+          "type": "string"
+        },
+        "fixed_parameters": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "description": "Parameters that were equal in the matched pair.",
+          "title": "Fixed Parameters",
+          "type": "object"
+        },
+        "left_value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Matched left value for differing_parameter.",
+          "title": "Left Value"
+        },
+        "left_variant": {
+          "$ref": "#/$defs/VariantRecord",
+          "description": "Left matched variant record."
+        },
+        "right_value": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Matched right value for differing_parameter.",
+          "title": "Right Value"
+        },
+        "right_variant": {
+          "$ref": "#/$defs/VariantRecord",
+          "description": "Right matched variant record."
+        }
+      },
+      "required": [
+        "case_id",
+        "differing_parameter",
+        "left_value",
+        "right_value",
+        "left_variant",
+        "right_variant",
+        "fixed_parameters"
+      ],
+      "title": "ComparisonResult",
+      "type": "object"
+    },
+    "ExperimentalParameters": {
+      "additionalProperties": false,
+      "description": "Experimental variables that define one graph/cluster variant.",
+      "properties": {
+        "case_id": {
+          "description": "UPENN-GBM case identifier from source metadata, for example UPENN-GBM-00013_11.",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "kmeans_cluster_count": {
+          "description": "Requested KMeans cluster count parsed from modules_kmeans_c<clusters>_s<seed>.csv.",
+          "minimum": 1,
+          "title": "Kmeans Cluster Count",
+          "type": "integer"
+        },
+        "knn_k": {
+          "description": "KNN neighborhood size used to build the graph.",
+          "minimum": 1,
+          "title": "Knn K",
+          "type": "integer"
+        },
+        "node_count": {
+          "description": "Actual number of sampled graph nodes in nodes.csv.",
+          "minimum": 1,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "requested_max_nodes": {
+          "description": "Requested sampling cap from source run metadata, usually max_nodes.",
+          "minimum": 1,
+          "title": "Requested Max Nodes",
+          "type": "integer"
+        },
+        "seed": {
+          "description": "Random seed for the graph/node-sampling run, parsed from the run folder.",
+          "minimum": 0,
+          "title": "Seed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "case_id",
+        "node_count",
+        "requested_max_nodes",
+        "seed",
+        "knn_k",
+        "kmeans_cluster_count"
+      ],
+      "title": "ExperimentalParameters",
+      "type": "object"
+    },
+    "SourcePaths": {
+      "additionalProperties": false,
+      "description": "Relative source artifact paths for one variant.",
+      "properties": {
+        "case_dir": {
+          "description": "Nested case directory relative to catalog corpus_root.",
+          "title": "Case Dir",
+          "type": "string"
+        },
+        "cluster_file": {
+          "description": "modules_kmeans_c*_s*.csv path relative to catalog corpus_root.",
+          "title": "Cluster File",
+          "type": "string"
+        },
+        "edges_file": {
+          "description": "edges_k*.csv path relative to catalog corpus_root.",
+          "title": "Edges File",
+          "type": "string"
+        },
+        "metrics_file": {
+          "description": "metrics.json path relative to catalog corpus_root.",
+          "title": "Metrics File",
+          "type": "string"
+        },
+        "module_metrics_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "module_metrics_kmeans_c*_s*.json path relative to catalog corpus_root, when present.",
+          "title": "Module Metrics File"
+        },
+        "nodes_file": {
+          "description": "nodes.csv path relative to catalog corpus_root.",
+          "title": "Nodes File",
+          "type": "string"
+        },
+        "run_dir": {
+          "description": "Run directory relative to catalog corpus_root.",
+          "title": "Run Dir",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_dir",
+        "case_dir",
+        "nodes_file",
+        "edges_file",
+        "cluster_file",
+        "metrics_file"
+      ],
+      "title": "SourcePaths",
+      "type": "object"
+    },
+    "TopologySummary": {
+      "additionalProperties": false,
+      "description": "Public summary contract for topology-level catalog information.",
+      "properties": {
+        "available_kmeans_cluster_counts": {
+          "description": "KMeans cluster counts available for this topology.",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Available Kmeans Cluster Counts",
+          "type": "array"
+        },
+        "available_knn_k": {
+          "description": "KNN k values available for this topology.",
+          "items": {
+            "type": "integer"
+          },
+          "title": "Available Knn K",
+          "type": "array"
+        },
+        "case_id": {
+          "description": "Resolved UPENN-GBM case ID.",
+          "title": "Case Id",
+          "type": "string"
+        },
+        "cluster_assignment_semantics": {
+          "default": "kmeans_cluster_assignments_not_graph_communities",
+          "description": "KMeans assignments are not graph communities/modules.",
+          "title": "Cluster Assignment Semantics",
+          "type": "string"
+        },
+        "coordinate_columns": {
+          "default": [
+            "x",
+            "y",
+            "z"
+          ],
+          "description": "Coordinate columns used by topology-compatible node files.",
+          "maxItems": 3,
+          "minItems": 3,
+          "prefixItems": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "Coordinate Columns",
+          "type": "array"
+        },
+        "node_count": {
+          "description": "Number of topology nodes.",
+          "minimum": 1,
+          "title": "Node Count",
+          "type": "integer"
+        },
+        "requested_max_nodes": {
+          "description": "Requested node sampling cap.",
+          "minimum": 1,
+          "title": "Requested Max Nodes",
+          "type": "integer"
+        },
+        "seed": {
+          "description": "Graph/node-sampling random seed.",
+          "minimum": 0,
+          "title": "Seed",
+          "type": "integer"
+        },
+        "topology_id": {
+          "description": "Stable topology or node-set identifier.",
+          "title": "Topology Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "topology_id",
+        "case_id",
+        "node_count",
+        "seed",
+        "requested_max_nodes"
+      ],
+      "title": "TopologySummary",
+      "type": "object"
+    },
+    "VariantRecord": {
+      "additionalProperties": false,
+      "description": "Frozen public record for one graph and KMeans cluster artifact variant.",
+      "properties": {
+        "cluster_assignment_semantics": {
+          "default": "kmeans_cluster_assignments_not_graph_communities",
+          "description": "Semantic warning: KMeans assignments are visualization partitions, not graph communities or graph modules.",
+          "title": "Cluster Assignment Semantics",
+          "type": "string"
+        },
+        "edge_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Number of graph edges reported by source metrics, when present.",
+          "title": "Edge Count"
+        },
+        "k_effective": {
+          "description": "Effective KNN k reported by source metrics.",
+          "minimum": 1,
+          "title": "K Effective",
+          "type": "integer"
+        },
+        "k_requested": {
+          "description": "Requested KNN k reported by source metrics.",
+          "minimum": 1,
+          "title": "K Requested",
+          "type": "integer"
+        },
+        "kmeans_seed": {
+          "description": "KMeans seed parsed from the cluster assignment filename.",
+          "minimum": 0,
+          "title": "Kmeans Seed",
+          "type": "integer"
+        },
+        "parameters": {
+          "$ref": "#/$defs/ExperimentalParameters",
+          "description": "Distinct experimental variables represented by this variant."
+        },
+        "paths": {
+          "$ref": "#/$defs/SourcePaths",
+          "description": "Relative artifact paths for this variant. Paths are never serialized as absolute paths."
+        },
+        "status": {
+          "description": "Source processing status; generated catalogs require 'ok'.",
+          "title": "Status",
+          "type": "string"
+        },
+        "variant_id": {
+          "description": "Canonical variant key: <case_id>__n<node_count>__max<requested_max_nodes>__s<seed>__k<knn_k>__c<clusters>.",
+          "title": "Variant Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "variant_id",
+        "parameters",
+        "paths",
+        "status",
+        "k_effective",
+        "k_requested",
+        "kmeans_seed"
+      ],
+      "title": "VariantRecord",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Schema-only bundle that keeps all public contracts in one JSON Schema artifact.",
+  "properties": {
+    "catalog": {
+      "$ref": "#/$defs/Catalog",
+      "description": "Top-level catalog contract."
+    },
+    "cluster_summary": {
+      "$ref": "#/$defs/ClusterSummary",
+      "description": "ClusterSummary contract."
+    },
+    "comparison_request": {
+      "$ref": "#/$defs/ComparisonRequest",
+      "description": "ComparisonRequest contract."
+    },
+    "comparison_result": {
+      "$ref": "#/$defs/ComparisonResult",
+      "description": "ComparisonResult contract."
+    },
+    "topology_summary": {
+      "$ref": "#/$defs/TopologySummary",
+      "description": "TopologySummary contract."
+    },
+    "variant_record": {
+      "$ref": "#/$defs/VariantRecord",
+      "description": "VariantRecord contract."
+    }
+  },
+  "required": [
+    "catalog",
+    "variant_record",
+    "comparison_request",
+    "comparison_result",
+    "topology_summary",
+    "cluster_summary"
+  ],
+  "title": "CatalogContractBundle",
+  "type": "object"
+}

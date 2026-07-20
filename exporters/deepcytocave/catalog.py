@@ -1,13 +1,14 @@
-"""Dataset catalog and controlled-comparison validation for UPENN-GBM graph runs."""
+"""Dataset catalog contracts and controlled-comparison validation for UPENN-GBM."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 try:  # Pydantic v2
     from pydantic import ConfigDict, field_validator
@@ -20,8 +21,17 @@ except ImportError:  # Pydantic v1
     PYDANTIC_V2 = False
 
 
-CATALOG_SCHEMA_VERSION = 1
+CATALOG_SCHEMA_VERSION = "0.1"
+SUPPORTED_SCHEMA_MAJOR = "0"
+RUNTIME_ROOT_ENV_VAR = "DEEPCYTOCAVE_CORPUS_ROOT"
 KMEANS_ASSIGNMENT_SEMANTICS = "kmeans_cluster_assignments_not_graph_communities"
+DEMO_COMPARISON_CASE_IDS = (
+    "UPENN-GBM-00002_11",
+    "UPENN-GBM-00006_11",
+    "UPENN-GBM-00009_11",
+    "UPENN-GBM-00011_11",
+    "UPENN-GBM-00013_11",
+)
 
 EXPERIMENTAL_PARAMETERS = {
     "case_id",
@@ -61,14 +71,15 @@ EDGE_FILE_RE = re.compile(r"(?:^|_)k(?P<knn_k>\d+)(?:_|\.|$)")
 CLUSTER_FILE_RE = re.compile(
     r"^modules_kmeans_c(?P<kmeans_cluster_count>\d+)_s(?P<kmeans_seed>\d+)\.csv$"
 )
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 class CatalogError(Exception):
-    """Base class for catalog build and comparison errors."""
+    """Base class for catalog build, load, and comparison errors."""
 
 
 class MissingMetadataError(CatalogError):
-    """Raised when required metadata is absent."""
+    """Raised when required source metadata is absent."""
 
 
 class MetadataConflictError(CatalogError):
@@ -76,7 +87,7 @@ class MetadataConflictError(CatalogError):
 
 
 class DuplicateVariantError(CatalogError):
-    """Raised when two files describe the same variant ID."""
+    """Raised when two source files describe the same variant ID."""
 
 
 class InvalidComparisonParameterError(CatalogError):
@@ -84,7 +95,7 @@ class InvalidComparisonParameterError(CatalogError):
 
 
 class VariantNotFoundError(CatalogError):
-    """Raised when no catalog variant matches a requested comparison side."""
+    """Raised when no catalog variant matches a requested case or comparison side."""
 
 
 class AmbiguousComparisonError(CatalogError):
@@ -99,44 +110,129 @@ class ConfoundedComparisonError(CatalogError):
         self.confounds = confounds
 
 
+class UnsupportedSchemaVersionError(CatalogError):
+    """Raised when a catalog has an unsupported major schema version."""
+
+
 class CatalogModel(BaseModel):
+    """Strict base model for public catalog contracts."""
+
     if PYDANTIC_V2:
-        model_config = ConfigDict(extra="forbid", frozen=True)
+        model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
     else:
+
         class Config:
             extra = "forbid"
             allow_mutation = False
+            allow_population_by_field_name = True
 
 
 class ExperimentalParameters(CatalogModel):
-    case_id: str
-    node_count: int = Field(..., ge=1)
-    requested_max_nodes: int = Field(..., ge=1)
-    seed: int = Field(..., ge=0)
-    knn_k: int = Field(..., ge=1)
-    kmeans_cluster_count: int = Field(..., ge=1)
+    """Experimental variables that define one graph/cluster variant."""
+
+    case_id: str = Field(
+        ...,
+        description="UPENN-GBM case identifier from source metadata, for example UPENN-GBM-00013_11.",
+    )
+    node_count: int = Field(
+        ...,
+        ge=1,
+        description="Actual number of sampled graph nodes in nodes.csv.",
+    )
+    requested_max_nodes: int = Field(
+        ...,
+        ge=1,
+        description="Requested sampling cap from source run metadata, usually max_nodes.",
+    )
+    seed: int = Field(
+        ...,
+        ge=0,
+        description="Random seed for the graph/node-sampling run, parsed from the run folder.",
+    )
+    knn_k: int = Field(
+        ...,
+        ge=1,
+        description="KNN neighborhood size used to build the graph.",
+    )
+    kmeans_cluster_count: int = Field(
+        ...,
+        ge=1,
+        description="Requested KMeans cluster count parsed from modules_kmeans_c<clusters>_s<seed>.csv.",
+    )
 
 
 class SourcePaths(CatalogModel):
-    run_dir: str
-    case_dir: str
-    nodes_file: str
-    edges_file: str
-    cluster_file: str
-    metrics_file: str
-    module_metrics_file: str | None = None
+    """Relative source artifact paths for one variant."""
+
+    run_dir: str = Field(..., description="Run directory relative to catalog corpus_root.")
+    case_dir: str = Field(..., description="Nested case directory relative to catalog corpus_root.")
+    nodes_file: str = Field(..., description="nodes.csv path relative to catalog corpus_root.")
+    edges_file: str = Field(..., description="edges_k*.csv path relative to catalog corpus_root.")
+    cluster_file: str = Field(
+        ...,
+        description="modules_kmeans_c*_s*.csv path relative to catalog corpus_root.",
+    )
+    metrics_file: str = Field(..., description="metrics.json path relative to catalog corpus_root.")
+    module_metrics_file: str | None = Field(
+        default=None,
+        description="module_metrics_kmeans_c*_s*.json path relative to catalog corpus_root, when present.",
+    )
+
+    @field_validator(
+        "run_dir",
+        "case_dir",
+        "nodes_file",
+        "edges_file",
+        "cluster_file",
+        "metrics_file",
+        "module_metrics_file",
+    )
+    def _reject_absolute_paths(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if is_absolute_path_string(value):
+            raise ValueError(f"catalog artifact path must be relative, got {value!r}")
+        return normalize_portable_path(value)
 
 
-class GraphVariant(CatalogModel):
-    variant_id: str
-    parameters: ExperimentalParameters
-    paths: SourcePaths
-    status: str
-    edge_count: int | None = Field(default=None, ge=0)
-    k_effective: int
-    k_requested: int
-    kmeans_seed: int
-    cluster_assignment_semantics: str = KMEANS_ASSIGNMENT_SEMANTICS
+class VariantRecord(CatalogModel):
+    """Frozen public record for one graph and KMeans cluster artifact variant."""
+
+    variant_id: str = Field(
+        ...,
+        description=(
+            "Canonical variant key: "
+            "<case_id>__n<node_count>__max<requested_max_nodes>__s<seed>__k<knn_k>__c<clusters>."
+        ),
+    )
+    parameters: ExperimentalParameters = Field(
+        ...,
+        description="Distinct experimental variables represented by this variant.",
+    )
+    paths: SourcePaths = Field(
+        ...,
+        description="Relative artifact paths for this variant. Paths are never serialized as absolute paths.",
+    )
+    status: str = Field(..., description="Source processing status; generated catalogs require 'ok'.")
+    edge_count: int | None = Field(
+        default=None,
+        ge=0,
+        description="Number of graph edges reported by source metrics, when present.",
+    )
+    k_effective: int = Field(..., ge=1, description="Effective KNN k reported by source metrics.")
+    k_requested: int = Field(..., ge=1, description="Requested KNN k reported by source metrics.")
+    kmeans_seed: int = Field(
+        ...,
+        ge=0,
+        description="KMeans seed parsed from the cluster assignment filename.",
+    )
+    cluster_assignment_semantics: str = Field(
+        default=KMEANS_ASSIGNMENT_SEMANTICS,
+        description=(
+            "Semantic warning: KMeans assignments are visualization partitions, "
+            "not graph communities or graph modules."
+        ),
+    )
 
     @property
     def case_id(self) -> str:
@@ -153,15 +249,49 @@ class GraphVariant(CatalogModel):
         }
 
 
-class MatchedComparison(CatalogModel):
-    case_id: str
-    differing_parameter: str
-    left_value: int | str
-    right_value: int | str
-    left_variant: GraphVariant
-    right_variant: GraphVariant
-    fixed_parameters: dict[str, int | str]
-    confounds: dict[str, tuple[int | str, int | str]] = Field(default_factory=dict)
+class ComparisonRequest(CatalogModel):
+    """Public request contract for finding a controlled comparison."""
+
+    case_id: str = Field(
+        ...,
+        description="Case ID to compare. Base IDs such as UPENN-GBM-00013 may resolve to UPENN-GBM-00013_11.",
+    )
+    differing_parameter: str = Field(
+        ...,
+        description="The single experimental parameter intended to differ, for example knn_k.",
+    )
+    left_value: int | str = Field(..., description="Value of differing_parameter on the left side.")
+    right_value: int | str = Field(..., description="Value of differing_parameter on the right side.")
+    fixed_parameters: dict[str, int | str] = Field(
+        default_factory=dict,
+        description=(
+            "Experimental variables that must be held constant. For KNN k comparisons, "
+            "case, node_count, requested_max_nodes, seed, and kmeans_cluster_count should be fixed."
+        ),
+    )
+    allow_confounded: bool = Field(
+        default=False,
+        description="When false, reject comparisons that change variables other than differing_parameter.",
+    )
+
+
+class ComparisonResult(CatalogModel):
+    """Public result contract for a matched comparison."""
+
+    case_id: str = Field(..., description="Resolved catalog case ID used for matching.")
+    differing_parameter: str = Field(..., description="The single requested differing parameter.")
+    left_value: int | str = Field(..., description="Matched left value for differing_parameter.")
+    right_value: int | str = Field(..., description="Matched right value for differing_parameter.")
+    left_variant: VariantRecord = Field(..., description="Left matched variant record.")
+    right_variant: VariantRecord = Field(..., description="Right matched variant record.")
+    fixed_parameters: dict[str, int | str] = Field(
+        ...,
+        description="Parameters that were equal in the matched pair.",
+    )
+    confounds: dict[str, tuple[int | str, int | str]] = Field(
+        default_factory=dict,
+        description="Parameters that also changed. Empty for controlled comparisons.",
+    )
 
     @field_validator("confounds")
     def _sort_confounds(
@@ -170,22 +300,122 @@ class MatchedComparison(CatalogModel):
         return {key: value[key] for key in sorted(value)}
 
 
-class DatasetCatalog(CatalogModel):
-    schema_version: int = CATALOG_SCHEMA_VERSION
-    corpus_root: str
-    variants: list[GraphVariant]
-    experimental_parameters: list[str] = Field(
-        default_factory=lambda: sorted(EXPERIMENTAL_PARAMETERS)
+class TopologySummary(CatalogModel):
+    """Public summary contract for topology-level catalog information."""
+
+    topology_id: str = Field(..., description="Stable topology or node-set identifier.")
+    case_id: str = Field(..., description="Resolved UPENN-GBM case ID.")
+    node_count: int = Field(..., ge=1, description="Number of topology nodes.")
+    seed: int = Field(..., ge=0, description="Graph/node-sampling random seed.")
+    requested_max_nodes: int = Field(..., ge=1, description="Requested node sampling cap.")
+    available_knn_k: list[int] = Field(
+        default_factory=list,
+        description="KNN k values available for this topology.",
     )
+    available_kmeans_cluster_counts: list[int] = Field(
+        default_factory=list,
+        description="KMeans cluster counts available for this topology.",
+    )
+    coordinate_columns: tuple[str, str, str] = Field(
+        default=("x", "y", "z"),
+        description="Coordinate columns used by topology-compatible node files.",
+    )
+    cluster_assignment_semantics: str = Field(
+        default=KMEANS_ASSIGNMENT_SEMANTICS,
+        description="KMeans assignments are not graph communities/modules.",
+    )
+
+
+class ClusterSummary(CatalogModel):
+    """Public summary contract for one cluster assignment artifact."""
+
+    variant_id: str = Field(..., description="VariantRecord.variant_id for this cluster artifact.")
+    case_id: str = Field(..., description="Resolved UPENN-GBM case ID.")
+    kmeans_cluster_count: int = Field(..., ge=1, description="Requested KMeans cluster count.")
+    kmeans_seed: int = Field(..., ge=0, description="KMeans seed parsed from the artifact filename.")
+    n_nodes: int = Field(..., ge=1, description="Number of nodes assigned to clusters.")
+    n_modules_nonempty: int | None = Field(
+        default=None,
+        ge=0,
+        description="Number of nonempty KMeans clusters reported by module metrics, when available.",
+    )
+    module_size_min: int | None = Field(
+        default=None,
+        ge=0,
+        description="Minimum cluster size reported by module metrics, when available.",
+    )
+    module_size_max: int | None = Field(
+        default=None,
+        ge=0,
+        description="Maximum cluster size reported by module metrics, when available.",
+    )
+    module_size_entropy: float | None = Field(
+        default=None,
+        description="Cluster-size entropy reported by module metrics, when available.",
+    )
+    source_module_metrics_file: str | None = Field(
+        default=None,
+        description="Relative module metrics JSON path, when available.",
+    )
+    cluster_assignment_semantics: str = Field(
+        default=KMEANS_ASSIGNMENT_SEMANTICS,
+        description="KMeans assignments are not graph communities/modules.",
+    )
+
+    @field_validator("source_module_metrics_file")
+    def _reject_absolute_metrics_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if is_absolute_path_string(value):
+            raise ValueError(f"source_module_metrics_file must be relative, got {value!r}")
+        return normalize_portable_path(value)
+
+
+class Catalog(CatalogModel):
+    """Top-level portable catalog contract."""
+
+    _runtime_corpus_root: Path | None = PrivateAttr(default=None)
+
+    schema_version: str = Field(
+        default=CATALOG_SCHEMA_VERSION,
+        description="Catalog schema version. Version 0.1 is the initial frozen public contract.",
+    )
+    corpus_root: str = Field(
+        default="outputs",
+        description=(
+            "Portable corpus root used to resolve relative artifact paths. "
+            "Serialized catalogs must not store machine-specific absolute paths."
+        ),
+    )
+    variants: list[VariantRecord] = Field(
+        default_factory=list,
+        description="Deterministically sorted variant records.",
+    )
+    experimental_parameters: list[str] = Field(
+        default_factory=lambda: sorted(EXPERIMENTAL_PARAMETERS),
+        description="Experimental variables that controlled comparisons reason over.",
+    )
+
+    @field_validator("schema_version")
+    def _validate_schema_version(cls, value: str) -> str:
+        if not isinstance(value, str):
+            raise ValueError("schema_version must be a string")
+        return value
+
+    @field_validator("corpus_root")
+    def _validate_portable_corpus_root(cls, value: str) -> str:
+        if is_absolute_path_string(value):
+            raise ValueError(f"corpus_root must be portable and relative, got {value!r}")
+        return normalize_portable_path(value)
 
     def list_cases(self) -> list[str]:
         return sorted({variant.case_id for variant in self.variants})
 
-    def list_variants(self, case_id: str) -> list[GraphVariant]:
+    def list_variants(self, case_id: str) -> list[VariantRecord]:
         resolved_case_id = self.resolve_case_id(case_id)
         return [variant for variant in self.variants if variant.case_id == resolved_case_id]
 
-    def describe_variant(self, variant_id: str) -> GraphVariant:
+    def describe_variant(self, variant_id: str) -> VariantRecord:
         for variant in self.variants:
             if variant.variant_id == variant_id:
                 return variant
@@ -200,10 +430,22 @@ class DatasetCatalog(CatalogModel):
         fixed_parameters: dict[str, int | str],
         *,
         allow_confounded: bool = False,
-    ) -> MatchedComparison:
-        resolved_case_id = self.resolve_case_id(case_id)
-        differing = normalize_parameter_name(differing_parameter)
-        fixed = normalize_fixed_parameters(fixed_parameters)
+    ) -> ComparisonResult:
+        return self.find_matched_comparison_request(
+            ComparisonRequest(
+                case_id=case_id,
+                differing_parameter=differing_parameter,
+                left_value=left_value,
+                right_value=right_value,
+                fixed_parameters=fixed_parameters,
+                allow_confounded=allow_confounded,
+            )
+        )
+
+    def find_matched_comparison_request(self, request: ComparisonRequest) -> ComparisonResult:
+        resolved_case_id = self.resolve_case_id(request.case_id)
+        differing = normalize_parameter_name(request.differing_parameter)
+        fixed = normalize_fixed_parameters(request.fixed_parameters)
         if differing in fixed:
             raise InvalidComparisonParameterError(
                 f"fixed_parameters must not include the differing parameter {differing!r}"
@@ -211,14 +453,14 @@ class DatasetCatalog(CatalogModel):
         fixed_case_id = fixed.pop("case_id", None)
         if fixed_case_id is not None and self.resolve_case_id(str(fixed_case_id)) != resolved_case_id:
             raise InvalidComparisonParameterError(
-                f"fixed_parameters case_id={fixed_case_id!r} does not match {case_id!r}"
+                f"fixed_parameters case_id={fixed_case_id!r} does not match {request.case_id!r}"
             )
 
-        left_value = normalize_parameter_value(differing, left_value)
-        right_value = normalize_parameter_value(differing, right_value)
+        left_value = normalize_parameter_value(differing, request.left_value)
+        right_value = normalize_parameter_value(differing, request.right_value)
         candidates = [variant for variant in self.variants if variant.case_id == resolved_case_id]
         if not candidates:
-            raise VariantNotFoundError(f"No variants found for case_id={case_id!r}")
+            raise VariantNotFoundError(f"No variants found for case_id={request.case_id!r}")
 
         candidates = [
             variant
@@ -237,27 +479,27 @@ class DatasetCatalog(CatalogModel):
         ]
         if not left:
             raise VariantNotFoundError(
-                f"No {case_id!r} variant found with {differing}={left_value!r} "
+                f"No {request.case_id!r} variant found with {differing}={left_value!r} "
                 f"and fixed parameters {fixed!r}"
             )
         if not right:
             raise VariantNotFoundError(
-                f"No {case_id!r} variant found with {differing}={right_value!r} "
+                f"No {request.case_id!r} variant found with {differing}={right_value!r} "
                 f"and fixed parameters {fixed!r}"
             )
 
-        pairs: list[MatchedComparison] = []
-        confounded_pairs: list[tuple[GraphVariant, GraphVariant, dict[str, tuple[Any, Any]]]] = []
+        pairs: list[ComparisonResult] = []
+        confounded_pairs: list[tuple[VariantRecord, VariantRecord, dict[str, tuple[Any, Any]]]] = []
         for left_variant in left:
             for right_variant in right:
                 confounds = changed_parameters(left_variant, right_variant, excluding=differing)
                 if confounds:
                     confounded_pairs.append((left_variant, right_variant, confounds))
-                    if not allow_confounded:
+                    if not request.allow_confounded:
                         continue
                 pair_fixed = common_fixed_parameters(left_variant, right_variant, excluding=differing)
                 pairs.append(
-                    MatchedComparison(
+                    ComparisonResult(
                         case_id=resolved_case_id,
                         differing_parameter=differing,
                         left_value=left_value,
@@ -269,7 +511,7 @@ class DatasetCatalog(CatalogModel):
                     )
                 )
 
-        if not pairs:
+        if not pairs and confounded_pairs:
             left_variant, right_variant, confounds = confounded_pairs[0]
             raise ConfoundedComparisonError(
                 "Comparison is confounded: "
@@ -280,6 +522,8 @@ class DatasetCatalog(CatalogModel):
                 ),
                 confounds,
             )
+        if not pairs:
+            raise VariantNotFoundError("No comparison pair matched the request")
         if len(pairs) > 1:
             raise AmbiguousComparisonError(
                 f"Comparison matched {len(pairs)} variant pairs. Add fixed_parameters for "
@@ -300,16 +544,98 @@ class DatasetCatalog(CatalogModel):
             )
         raise VariantNotFoundError(f"No variants found for case_id={case_id!r}")
 
+    def with_runtime_root(self, runtime_root: Path | str | None) -> Catalog:
+        if runtime_root is None:
+            return self
+        catalog = copy_model(self)
+        object.__setattr__(catalog, "_runtime_corpus_root", Path(runtime_root))
+        return catalog
+
+    def runtime_corpus_root(self, override: Path | str | None = None) -> Path:
+        if override is not None:
+            return Path(override)
+        if self._runtime_corpus_root is not None:
+            return self._runtime_corpus_root
+        env_root = os.environ.get(RUNTIME_ROOT_ENV_VAR)
+        if env_root:
+            return Path(env_root)
+        return Path(self.corpus_root)
+
+    def resolve_artifact_path(
+        self, artifact_path: str, runtime_root: Path | str | None = None
+    ) -> Path:
+        if is_absolute_path_string(artifact_path):
+            raise ValueError(f"catalog artifact paths must be relative, got {artifact_path!r}")
+        return self.runtime_corpus_root(runtime_root) / Path(artifact_path)
+
+    def topology_summaries(self) -> list[TopologySummary]:
+        by_topology: dict[tuple[str, int, int, int], list[VariantRecord]] = {}
+        for variant in self.variants:
+            params = variant.parameters
+            key = (params.case_id, params.node_count, params.requested_max_nodes, params.seed)
+            by_topology.setdefault(key, []).append(variant)
+
+        summaries: list[TopologySummary] = []
+        for (case_id, node_count, requested_max_nodes, seed), variants in sorted(by_topology.items()):
+            summaries.append(
+                TopologySummary(
+                    topology_id=f"{case_id}__n{node_count}__max{requested_max_nodes}__s{seed}",
+                    case_id=case_id,
+                    node_count=node_count,
+                    seed=seed,
+                    requested_max_nodes=requested_max_nodes,
+                    available_knn_k=sorted({variant.parameters.knn_k for variant in variants}),
+                    available_kmeans_cluster_counts=sorted(
+                        {variant.parameters.kmeans_cluster_count for variant in variants}
+                    ),
+                )
+            )
+        return summaries
+
+    def cluster_summaries(self) -> list[ClusterSummary]:
+        return [
+            ClusterSummary(
+                variant_id=variant.variant_id,
+                case_id=variant.case_id,
+                kmeans_cluster_count=variant.parameters.kmeans_cluster_count,
+                kmeans_seed=variant.kmeans_seed,
+                n_nodes=variant.parameters.node_count,
+                source_module_metrics_file=variant.paths.module_metrics_file,
+            )
+            for variant in self.variants
+        ]
+
     def to_json(self) -> str:
-        return json.dumps(model_to_data(self), indent=2, sort_keys=True) + "\n"
+        return deterministic_json(model_to_data(self))
 
 
-def scan_graph_corpus(corpus_root: Path) -> DatasetCatalog:
+class CatalogContractBundle(CatalogModel):
+    """Schema-only bundle that keeps all public contracts in one JSON Schema artifact."""
+
+    catalog: Catalog = Field(..., description="Top-level catalog contract.")
+    variant_record: VariantRecord = Field(..., description="VariantRecord contract.")
+    comparison_request: ComparisonRequest = Field(..., description="ComparisonRequest contract.")
+    comparison_result: ComparisonResult = Field(..., description="ComparisonResult contract.")
+    topology_summary: TopologySummary = Field(..., description="TopologySummary contract.")
+    cluster_summary: ClusterSummary = Field(..., description="ClusterSummary contract.")
+
+
+# Backward-compatible API names from the initial implementation.
+DatasetCatalog = Catalog
+GraphVariant = VariantRecord
+MatchedComparison = ComparisonResult
+
+
+def scan_graph_corpus(
+    corpus_root: Path,
+    *,
+    serialized_corpus_root: str | None = None,
+) -> Catalog:
     root = corpus_root.resolve()
     if not root.exists():
         raise FileNotFoundError(f"Corpus root does not exist: {root}")
     variants = sorted(_scan_variants(root), key=variant_sort_key)
-    seen: dict[str, GraphVariant] = {}
+    seen: dict[str, VariantRecord] = {}
     for variant in variants:
         existing = seen.get(variant.variant_id)
         if existing is not None:
@@ -318,23 +644,73 @@ def scan_graph_corpus(corpus_root: Path) -> DatasetCatalog:
                 f"{existing.paths.case_dir!r} and {variant.paths.case_dir!r}"
             )
         seen[variant.variant_id] = variant
-    return DatasetCatalog(corpus_root=str(root), variants=variants)
+    return Catalog(
+        corpus_root=serialized_corpus_root or portable_corpus_root(corpus_root),
+        variants=variants,
+    )
 
 
-def write_catalog(catalog: DatasetCatalog, output_path: Path) -> Path:
+def write_catalog(catalog: Catalog, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(catalog.to_json(), encoding="utf-8")
     return output_path
 
 
-def load_catalog(path: Path) -> DatasetCatalog:
+def load_catalog(path: Path, *, runtime_root: Path | str | None = None) -> Catalog:
     text = path.read_text(encoding="utf-8")
-    if hasattr(DatasetCatalog, "model_validate_json"):
-        return DatasetCatalog.model_validate_json(text)
-    return DatasetCatalog.parse_raw(text)
+    payload = parse_catalog_payload(text, path)
+    check_schema_version(payload.get("schema_version"), path)
+    if hasattr(Catalog, "model_validate"):
+        catalog = Catalog.model_validate(payload)
+    else:
+        catalog = Catalog.parse_obj(payload)
+    return catalog.with_runtime_root(runtime_root)
 
 
-def _scan_variants(root: Path) -> Iterable[GraphVariant]:
+def generate_catalog_schema() -> dict[str, Any]:
+    if hasattr(CatalogContractBundle, "model_json_schema"):
+        schema = CatalogContractBundle.model_json_schema(ref_template="#/$defs/{model}")
+    else:
+        schema = CatalogContractBundle.schema(ref_template="#/definitions/{model}")
+    return sort_json_value(schema)
+
+
+def write_catalog_schema(output_path: Path) -> Path:
+    output_path.write_text(deterministic_json(generate_catalog_schema()), encoding="utf-8")
+    return output_path
+
+
+def build_demo_catalog(catalog: Catalog) -> Catalog:
+    desired_keys = [
+        (case_id, 0, 20, 16)
+        for case_id in DEMO_COMPARISON_CASE_IDS
+    ]
+    desired_keys.append(("UPENN-GBM-00013_11", 0, 40, 16))
+    selected: list[VariantRecord] = []
+    seen_ids: set[str] = set()
+    for case_id, seed, knn_k, cluster_count in desired_keys:
+        matches = [
+            variant
+            for variant in catalog.variants
+            if variant.case_id == case_id
+            and variant.parameters.seed == seed
+            and variant.parameters.knn_k == knn_k
+            and variant.parameters.kmeans_cluster_count == cluster_count
+        ]
+        if not matches:
+            continue
+        variant = sorted(matches, key=variant_sort_key)[0]
+        if variant.variant_id not in seen_ids:
+            selected.append(variant)
+            seen_ids.add(variant.variant_id)
+    return Catalog(corpus_root=catalog.corpus_root, variants=selected)
+
+
+def write_demo_catalog(catalog: Catalog, output_path: Path) -> Path:
+    return write_catalog(build_demo_catalog(catalog), output_path)
+
+
+def _scan_variants(root: Path) -> Iterable[VariantRecord]:
     for metrics_path in sorted(root.rglob("metrics.json")):
         case_dir = metrics_path.parent
         metrics = read_json_object(metrics_path)
@@ -442,7 +818,7 @@ def make_variant(
     kmeans_cluster_count: int,
     kmeans_seed: int,
     status: str,
-) -> GraphVariant:
+) -> VariantRecord:
     parameters = ExperimentalParameters(
         case_id=case_id,
         node_count=node_count,
@@ -452,7 +828,7 @@ def make_variant(
         kmeans_cluster_count=kmeans_cluster_count,
     )
     variant_id = format_variant_id(parameters)
-    return GraphVariant(
+    return VariantRecord(
         variant_id=variant_id,
         parameters=parameters,
         paths=SourcePaths(
@@ -548,6 +924,29 @@ def read_json_object(path: Path) -> dict[str, Any]:
     return payload
 
 
+def parse_catalog_payload(text: str, source: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise UnsupportedSchemaVersionError(f"{source} is not valid catalog JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise UnsupportedSchemaVersionError(f"{source} must contain a catalog JSON object")
+    return payload
+
+
+def check_schema_version(value: Any, source: Path) -> None:
+    if not isinstance(value, str):
+        raise UnsupportedSchemaVersionError(
+            f"{source} schema_version must be a string such as {CATALOG_SCHEMA_VERSION!r}"
+        )
+    major = value.split(".", 1)[0]
+    if major != SUPPORTED_SCHEMA_MAJOR:
+        raise UnsupportedSchemaVersionError(
+            f"{source} schema_version {value!r} is unsupported; "
+            f"supported major version is {SUPPORTED_SCHEMA_MAJOR!r}"
+        )
+
+
 def require_file(path: Path) -> Path:
     if not path.exists():
         raise MissingMetadataError(f"Required file is missing: {path}")
@@ -594,14 +993,37 @@ def coerce_int(value: Any, key: str, source: Path) -> int:
     return integer
 
 
-def relative_path(root: Path, path: Path) -> str:
+def relative_path(root: Path, path: Path | None) -> str:
+    if path is None:
+        raise ValueError("path must not be None")
     try:
         return path.resolve().relative_to(root).as_posix()
     except ValueError:
-        return str(path)
+        candidate = normalize_portable_path(str(path))
+        if is_absolute_path_string(candidate):
+            raise ValueError(f"path is outside catalog root and cannot be serialized: {path}")
+        return candidate
 
 
-def variant_sort_key(variant: GraphVariant) -> tuple[str, int, int, int, int, str]:
+def portable_corpus_root(corpus_root: Path) -> str:
+    candidate = normalize_portable_path(str(corpus_root))
+    if not is_absolute_path_string(candidate):
+        return candidate or "."
+    try:
+        return normalize_portable_path(str(corpus_root.resolve().relative_to(Path.cwd().resolve())))
+    except ValueError:
+        return corpus_root.name
+
+
+def normalize_portable_path(value: str) -> str:
+    return value.replace("\\", "/")
+
+
+def is_absolute_path_string(value: str) -> bool:
+    return Path(value).is_absolute() or bool(WINDOWS_DRIVE_RE.match(value))
+
+
+def variant_sort_key(variant: VariantRecord) -> tuple[str, int, int, int, int, str]:
     params = variant.parameters
     return (
         params.case_id,
@@ -645,7 +1067,7 @@ def normalize_parameter_value(parameter: str, value: int | str) -> int | str:
 
 
 def changed_parameters(
-    left: GraphVariant, right: GraphVariant, *, excluding: str
+    left: VariantRecord, right: VariantRecord, *, excluding: str
 ) -> dict[str, tuple[int | str, int | str]]:
     left_params = left.parameter_map()
     right_params = right.parameter_map()
@@ -657,7 +1079,7 @@ def changed_parameters(
 
 
 def common_fixed_parameters(
-    left: GraphVariant, right: GraphVariant, *, excluding: str
+    left: VariantRecord, right: VariantRecord, *, excluding: str
 ) -> dict[str, int | str]:
     left_params = left.parameter_map()
     right_params = right.parameter_map()
@@ -672,3 +1094,21 @@ def model_to_data(model: BaseModel) -> dict[str, Any]:
     if hasattr(model, "model_dump"):
         return model.model_dump(mode="json")
     return json.loads(model.json())
+
+
+def copy_model(model: Catalog) -> Catalog:
+    if hasattr(model, "model_copy"):
+        return model.model_copy()
+    return model.copy()
+
+
+def deterministic_json(payload: Any) -> str:
+    return json.dumps(sort_json_value(payload), indent=2, sort_keys=True) + "\n"
+
+
+def sort_json_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: sort_json_value(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [sort_json_value(item) for item in value]
+    return value
