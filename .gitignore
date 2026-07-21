@@ -17,6 +17,7 @@ ARCHIVE/
 outputs*.tgz
 *.out
 *.err
+planner_runs/
 
 # Conda / environments
 conda-envs/

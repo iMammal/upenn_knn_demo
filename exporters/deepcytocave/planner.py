@@ -1,0 +1,620 @@
+"""Constrained planner-executor layer for DeepCytoCave catalog workflows."""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from pydantic import BaseModel, Field
+
+try:  # Pydantic v2
+    from pydantic import ConfigDict, field_validator
+
+    PYDANTIC_V2 = True
+except ImportError:  # Pydantic v1
+    from pydantic import validator as field_validator
+
+    ConfigDict = None  # type: ignore[assignment]
+    PYDANTIC_V2 = False
+
+from exporters.deepcytocave.catalog import (
+    Catalog,
+    ComparisonRequest,
+    ComparisonResult,
+    VariantNotFoundError,
+    deterministic_json,
+    is_absolute_path_string,
+    load_catalog,
+    model_to_data,
+)
+
+
+PLAN_SCHEMA_VERSION = "0.1"
+PRIMARY_PROMPT = (
+    "Compare k=20 and k=40 for UPENN-GBM-00013 while holding seed and cluster "
+    "count constant, display them side by side, summarize topology differences, "
+    "and export the results."
+)
+
+
+class PlannerError(Exception):
+    """Base class for constrained planner errors."""
+
+
+class PlanValidationError(PlannerError):
+    """Raised when a plan fails schema, action, or scientific validation."""
+
+
+class PlanApprovalError(PlannerError):
+    """Raised when execution is requested without explicit approval."""
+
+
+class EndpointExecutionError(PlannerError):
+    """Raised when an approved endpoint call fails."""
+
+
+class PlannerModel(BaseModel):
+    if PYDANTIC_V2:
+        model_config = ConfigDict(extra="forbid", frozen=True)
+    else:
+
+        class Config:
+            extra = "forbid"
+            allow_mutation = False
+
+
+class PlanStep(PlannerModel):
+    """One allow-listed deterministic executor action proposed by the planner."""
+
+    step_id: str = Field(..., description="Stable step identifier, unique within the plan.")
+    action: str = Field(..., description="ActionRegistry action name.")
+    parameters: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Action parameters validated by the registered action model.",
+    )
+    rationale: str | None = Field(
+        default=None,
+        description="Short non-executable explanation of why the step is needed.",
+    )
+
+
+class Plan(PlannerModel):
+    """Schema-valid JSON plan produced by the planner and executed after approval."""
+
+    schema_version: str = Field(default=PLAN_SCHEMA_VERSION, description="Plan schema version.")
+    goal: str = Field(..., description="Natural-language user goal this plan addresses.")
+    comparison_request: ComparisonRequest = Field(
+        ...,
+        description="Scientific comparison request that must pass catalog validation.",
+    )
+    steps: list[PlanStep] = Field(..., min_length=1, description="Allow-listed executor steps.")
+
+    @field_validator("schema_version")
+    def _check_schema_version(cls, value: str) -> str:
+        if value != PLAN_SCHEMA_VERSION:
+            raise ValueError(f"unsupported plan schema_version {value!r}")
+        return value
+
+    @field_validator("steps")
+    def _check_unique_steps(cls, value: list[PlanStep]) -> list[PlanStep]:
+        step_ids = [step.step_id for step in value]
+        if len(step_ids) != len(set(step_ids)):
+            raise ValueError("step_id values must be unique")
+        return value
+
+    def to_json(self) -> str:
+        return deterministic_json(model_to_data(self))
+
+
+class SelectVariantsParams(PlannerModel):
+    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
+    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
+    comparison_id: str = Field(..., description="Stable comparison identifier for CytoCave session state.")
+
+
+class SetSideBySideViewParams(PlannerModel):
+    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
+    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
+    layout: str = Field(default="side_by_side", description="Visualization layout name.")
+    title: str = Field(..., description="Human-readable view title.")
+
+    @field_validator("layout")
+    def _layout_must_be_side_by_side(cls, value: str) -> str:
+        if value != "side_by_side":
+            raise ValueError("layout must be 'side_by_side'")
+        return value
+
+
+class SummarizeTopologyParams(PlannerModel):
+    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
+    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
+    summary_id: str = Field(..., description="Stable summary identifier for the session.")
+
+
+class ExportSessionParams(PlannerModel):
+    export_path: str = Field(
+        ...,
+        description="Approved relative export path for the session export JSON.",
+    )
+    include_plan: bool = Field(default=True, description="Include validated plan reference in export.")
+    include_catalog_refs: bool = Field(default=True, description="Include selected catalog variant IDs.")
+
+
+class ActionResult(PlannerModel):
+    step_id: str
+    action: str
+    method: str
+    endpoint: str
+    request: dict[str, Any]
+    response: dict[str, Any]
+
+
+class PlannerMetrics(PlannerModel):
+    schema_validity: bool = False
+    correct_variant_selection: bool = False
+    execution_success: bool = False
+    replay_success: bool = False
+    unnecessary_step_count: int = 0
+
+
+class ValidatedPlan(PlannerModel):
+    plan: Plan
+    comparison: ComparisonResult
+    action_parameters: dict[str, dict[str, Any]]
+    metrics: PlannerMetrics
+
+
+@dataclass(frozen=True)
+class ActionSpec:
+    name: str
+    method: str
+    endpoint: str
+    parameter_model: type[PlannerModel]
+    required: bool = True
+
+
+class ActionRegistry:
+    """Allow-list of deterministic actions and their fixed REST endpoint schemas."""
+
+    def __init__(self, specs: list[ActionSpec] | None = None) -> None:
+        self._specs = {spec.name: spec for spec in (specs or default_action_specs())}
+
+    def get(self, action_name: str) -> ActionSpec:
+        try:
+            return self._specs[action_name]
+        except KeyError as exc:
+            raise PlanValidationError(f"unregistered action {action_name!r}") from exc
+
+    def names(self) -> list[str]:
+        return sorted(self._specs)
+
+    def specs(self) -> list[ActionSpec]:
+        return [self._specs[name] for name in self.names()]
+
+
+class RestClient(Protocol):
+    def call(self, method: str, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call an approved REST endpoint."""
+
+
+class ApprovedRestClient:
+    """Minimal REST client that only receives registry-approved endpoint paths."""
+
+    def __init__(self, base_url: str, *, timeout_seconds: float = 30.0) -> None:
+        normalized = base_url.rstrip("/")
+        if not (
+            normalized.startswith("http://127.0.0.1")
+            or normalized.startswith("http://localhost")
+            or normalized.startswith("https://127.0.0.1")
+            or normalized.startswith("https://localhost")
+        ):
+            raise ValueError("DeepCytoCave REST base_url must point to localhost/127.0.0.1")
+        self.base_url = normalized
+        self.timeout_seconds = timeout_seconds
+
+    def call(self, method: str, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method != "POST":
+            raise EndpointExecutionError(f"unsupported REST method {method!r}")
+        if not endpoint.startswith("/") or "://" in endpoint:
+            raise EndpointExecutionError(f"endpoint must be a registry path, got {endpoint!r}")
+        request = urllib.request.Request(
+            f"{self.base_url}{endpoint}",
+            data=json.dumps(payload, sort_keys=True).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                body = response.read().decode("utf-8")
+        except urllib.error.URLError as exc:
+            raise EndpointExecutionError(f"{method} {endpoint} failed: {exc}") from exc
+        if not body:
+            return {}
+        parsed = json.loads(body)
+        if not isinstance(parsed, dict):
+            raise EndpointExecutionError(f"{method} {endpoint} returned non-object JSON")
+        return parsed
+
+
+class FakeRestClient:
+    """Test/demo REST client that records approved calls without network access."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def call(self, method: str, endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+        call = {"method": method, "endpoint": endpoint, "payload": payload}
+        self.calls.append(call)
+        return {"ok": True, "call_index": len(self.calls), **call}
+
+
+@dataclass(frozen=True)
+class ValidationContext:
+    allowed_export_roots: tuple[Path, ...] = (Path("planner_runs"), Path("exports"), Path("demo"))
+
+
+def default_action_specs() -> list[ActionSpec]:
+    return [
+        ActionSpec(
+            name="select_variants",
+            method="POST",
+            endpoint="/api/session/variants/select",
+            parameter_model=SelectVariantsParams,
+        ),
+        ActionSpec(
+            name="set_side_by_side_view",
+            method="POST",
+            endpoint="/api/session/view/side-by-side",
+            parameter_model=SetSideBySideViewParams,
+        ),
+        ActionSpec(
+            name="summarize_topology_differences",
+            method="POST",
+            endpoint="/api/comparisons/topology/summary",
+            parameter_model=SummarizeTopologyParams,
+        ),
+        ActionSpec(
+            name="export_session",
+            method="POST",
+            endpoint="/api/session/export",
+            parameter_model=ExportSessionParams,
+        ),
+    ]
+
+
+def build_planner_prompt(goal: str, catalog_context: dict[str, Any], session_state: dict[str, Any]) -> str:
+    schema = plan_schema()
+    return (
+        "You are a constrained DeepCytoCave planner. Return only JSON that validates "
+        "against the supplied Plan schema. Do not include markdown, prose, code, shell "
+        "commands, Python, or arbitrary URLs. The executor can only run allow-listed "
+        "actions. CytoCave remains the source of visualization state. Use temperature 0.\n\n"
+        f"Goal:\n{goal}\n\n"
+        f"Catalog context JSON:\n{deterministic_json(catalog_context)}\n"
+        f"Current session state JSON:\n{deterministic_json(session_state)}\n"
+        f"Plan JSON Schema:\n{deterministic_json(schema)}"
+    )
+
+
+def plan_schema() -> dict[str, Any]:
+    if hasattr(Plan, "model_json_schema"):
+        return Plan.model_json_schema(ref_template="#/$defs/{model}")
+    return Plan.schema(ref_template="#/definitions/{model}")
+
+
+def parse_plan_json(text: str) -> Plan:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise PlanValidationError(f"planner returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise PlanValidationError("planner output must be a JSON object")
+    try:
+        if hasattr(Plan, "model_validate"):
+            return Plan.model_validate(payload)
+        return Plan.parse_obj(payload)
+    except Exception as exc:
+        raise PlanValidationError(f"planner output does not match Plan schema: {exc}") from exc
+
+
+def validate_plan(
+    plan: Plan,
+    catalog: Catalog,
+    *,
+    registry: ActionRegistry | None = None,
+    context: ValidationContext | None = None,
+) -> ValidatedPlan:
+    registry = registry or ActionRegistry()
+    context = context or ValidationContext()
+    comparison = catalog.find_matched_comparison_request(plan.comparison_request)
+    action_parameters: dict[str, dict[str, Any]] = {}
+    unnecessary_step_count = 0
+
+    seen_required: set[str] = set()
+    for step in plan.steps:
+        spec = registry.get(step.action)
+        params = parse_action_parameters(spec, step.parameters)
+        params_data = model_to_data(params)
+        validate_variant_references(params_data, catalog)
+        validate_step_matches_comparison(step.action, params_data, comparison)
+        if step.action == "export_session":
+            validate_export_path(str(params_data["export_path"]), context)
+        action_parameters[step.step_id] = params_data
+        if spec.required:
+            seen_required.add(step.action)
+        else:
+            unnecessary_step_count += 1
+
+    missing = {spec.name for spec in registry.specs() if spec.required} - seen_required
+    if missing:
+        raise PlanValidationError(f"plan is missing required action(s): {', '.join(sorted(missing))}")
+
+    expected_ids = {comparison.left_variant.variant_id, comparison.right_variant.variant_id}
+    selected_ids = {
+        value
+        for params in action_parameters.values()
+        for key, value in params.items()
+        if key.endswith("variant_id")
+    }
+    metrics = PlannerMetrics(
+        schema_validity=True,
+        correct_variant_selection=expected_ids.issubset(selected_ids),
+        unnecessary_step_count=unnecessary_step_count,
+    )
+    return ValidatedPlan(
+        plan=plan,
+        comparison=comparison,
+        action_parameters=action_parameters,
+        metrics=metrics,
+    )
+
+
+def execute_validated_plan(
+    validated: ValidatedPlan,
+    *,
+    client: RestClient,
+    run_dir: Path,
+    registry: ActionRegistry | None = None,
+    approved: bool = False,
+    replay: bool = False,
+) -> PlannerMetrics:
+    if not approved:
+        raise PlanApprovalError("human approval is required before executing a validated plan")
+    registry = registry or ActionRegistry()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "plan.json").write_text(validated.plan.to_json(), encoding="utf-8")
+    metrics = PlannerMetrics(
+        schema_validity=validated.metrics.schema_validity,
+        correct_variant_selection=validated.metrics.correct_variant_selection,
+        unnecessary_step_count=validated.metrics.unnecessary_step_count,
+    )
+
+    run_log_path = run_dir / "run_log.jsonl"
+    export_payload: dict[str, Any] | None = None
+    with run_log_path.open("w", encoding="utf-8") as handle:
+        for index, step in enumerate(validated.plan.steps, start=1):
+            spec = registry.get(step.action)
+            payload = validated.action_parameters[step.step_id]
+            response = client.call(spec.method, spec.endpoint, payload)
+            record = ActionResult(
+                step_id=step.step_id,
+                action=step.action,
+                method=spec.method,
+                endpoint=spec.endpoint,
+                request=payload,
+                response=response,
+            )
+            handle.write(
+                json.dumps(
+                    {
+                        "event_index": index,
+                        "event": "step_executed",
+                        "replay": replay,
+                        **model_to_data(record),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            )
+            if step.action == "export_session":
+                export_payload = {
+                    "plan_schema_version": validated.plan.schema_version,
+                    "goal": validated.plan.goal,
+                    "comparison": {
+                        "case_id": validated.comparison.case_id,
+                        "differing_parameter": validated.comparison.differing_parameter,
+                        "left_variant_id": validated.comparison.left_variant.variant_id,
+                        "right_variant_id": validated.comparison.right_variant.variant_id,
+                        "confounds": validated.comparison.confounds,
+                    },
+                    "export_endpoint_response": response,
+                    "action_sequence": [plan_step.action for plan_step in validated.plan.steps],
+                }
+
+    if export_payload is None:
+        export_payload = {"action_sequence": [step.action for step in validated.plan.steps]}
+    (run_dir / "session_export.json").write_text(
+        deterministic_json(export_payload),
+        encoding="utf-8",
+    )
+    metrics = PlannerMetrics(
+        schema_validity=metrics.schema_validity,
+        correct_variant_selection=metrics.correct_variant_selection,
+        execution_success=not replay,
+        replay_success=replay,
+        unnecessary_step_count=metrics.unnecessary_step_count,
+    )
+    return metrics
+
+
+def replay_plan(
+    plan_path: Path,
+    catalog: Catalog,
+    *,
+    client: RestClient,
+    run_dir: Path,
+    registry: ActionRegistry | None = None,
+    context: ValidationContext | None = None,
+    approved: bool = True,
+) -> PlannerMetrics:
+    plan = parse_plan_json(plan_path.read_text(encoding="utf-8"))
+    validated = validate_plan(plan, catalog, registry=registry, context=context)
+    return execute_validated_plan(
+        validated,
+        client=client,
+        run_dir=run_dir,
+        registry=registry,
+        approved=approved,
+        replay=True,
+    )
+
+
+def plan_with_llm(
+    goal: str,
+    *,
+    catalog_context: dict[str, Any],
+    session_state: dict[str, Any],
+    complete: Callable[[str], str],
+) -> Plan:
+    prompt = build_planner_prompt(goal, catalog_context, session_state)
+    return parse_plan_json(complete(prompt))
+
+
+def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
+    comparison = catalog.find_matched_comparison(
+        "UPENN-GBM-00013",
+        "knn_k",
+        20,
+        40,
+        {
+            "node_count": 21760,
+            "requested_max_nodes": 64000,
+            "seed": 0,
+            "kmeans_cluster_count": 16,
+        },
+    )
+    left_id = comparison.left_variant.variant_id
+    right_id = comparison.right_variant.variant_id
+    return Plan(
+        goal=PRIMARY_PROMPT,
+        comparison_request=ComparisonRequest(
+            case_id="UPENN-GBM-00013",
+            differing_parameter="knn_k",
+            left_value=20,
+            right_value=40,
+            fixed_parameters={
+                "node_count": 21760,
+                "requested_max_nodes": 64000,
+                "seed": 0,
+                "kmeans_cluster_count": 16,
+            },
+        ),
+        steps=[
+            PlanStep(
+                step_id="select_k20_k40",
+                action="select_variants",
+                parameters={
+                    "left_variant_id": left_id,
+                    "right_variant_id": right_id,
+                    "comparison_id": "upenn_gbm_00013_seed0_c16_k20_vs_k40",
+                },
+                rationale="Select the controlled k=20 and k=40 variants.",
+            ),
+            PlanStep(
+                step_id="display_side_by_side",
+                action="set_side_by_side_view",
+                parameters={
+                    "left_variant_id": left_id,
+                    "right_variant_id": right_id,
+                    "layout": "side_by_side",
+                    "title": "UPENN-GBM-00013 seed 0 C16 k20 vs k40",
+                },
+                rationale="Display the matched variants side by side in CytoCave.",
+            ),
+            PlanStep(
+                step_id="summarize_topology",
+                action="summarize_topology_differences",
+                parameters={
+                    "left_variant_id": left_id,
+                    "right_variant_id": right_id,
+                    "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta",
+                },
+                rationale="Ask the approved endpoint for deterministic topology-difference summary.",
+            ),
+            PlanStep(
+                step_id="export_results",
+                action="export_session",
+                parameters={
+                    "export_path": export_path,
+                    "include_plan": True,
+                    "include_catalog_refs": True,
+                },
+                rationale="Export approved session state and catalog references.",
+            ),
+        ],
+    )
+
+
+def parse_action_parameters(spec: ActionSpec, parameters: dict[str, Any]) -> PlannerModel:
+    try:
+        if hasattr(spec.parameter_model, "model_validate"):
+            return spec.parameter_model.model_validate(parameters)
+        return spec.parameter_model.parse_obj(parameters)
+    except Exception as exc:
+        raise PlanValidationError(f"invalid parameters for action {spec.name!r}: {exc}") from exc
+
+
+def validate_variant_references(parameters: dict[str, Any], catalog: Catalog) -> None:
+    for key, value in parameters.items():
+        if key.endswith("variant_id"):
+            try:
+                catalog.describe_variant(str(value))
+            except VariantNotFoundError as exc:
+                raise PlanValidationError(f"{key} references unknown variant {value!r}") from exc
+
+
+def validate_step_matches_comparison(
+    action: str, parameters: dict[str, Any], comparison: ComparisonResult
+) -> None:
+    expected = {comparison.left_variant.variant_id, comparison.right_variant.variant_id}
+    present = {
+        str(value)
+        for key, value in parameters.items()
+        if key in {"left_variant_id", "right_variant_id"}
+    }
+    if present and present != expected:
+        raise PlanValidationError(
+            f"action {action!r} references variants {sorted(present)}, expected {sorted(expected)}"
+        )
+
+
+def validate_export_path(export_path: str, context: ValidationContext) -> None:
+    if is_absolute_path_string(export_path):
+        raise PlanValidationError(f"export_path must be relative and approved, got {export_path!r}")
+    normalized = Path(export_path)
+    if ".." in normalized.parts:
+        raise PlanValidationError(f"export_path must not traverse parent directories: {export_path!r}")
+    if normalized.suffix.lower() != ".json":
+        raise PlanValidationError("export_path must name a .json file")
+    allowed = any(is_relative_to(normalized, root) for root in context.allowed_export_roots)
+    if not allowed:
+        roots = ", ".join(root.as_posix() for root in context.allowed_export_roots)
+        raise PlanValidationError(f"export_path {export_path!r} is outside approved roots: {roots}")
+
+
+def load_default_catalog(path: Path = Path("catalog.json")) -> Catalog:
+    return load_catalog(path)
+
+
+def is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True

@@ -1,0 +1,60 @@
+{
+  "comparison_request": {
+    "allow_confounded": false,
+    "case_id": "UPENN-GBM-00013",
+    "differing_parameter": "knn_k",
+    "fixed_parameters": {
+      "kmeans_cluster_count": 16,
+      "node_count": 21760,
+      "requested_max_nodes": 64000,
+      "seed": 0
+    },
+    "left_value": 20,
+    "right_value": 40
+  },
+  "goal": "Compare k=20 and k=40 for UPENN-GBM-00013 while holding seed and cluster count constant, display them side by side, summarize topology differences, and export the results.",
+  "schema_version": "0.1",
+  "steps": [
+    {
+      "action": "select_variants",
+      "parameters": {
+        "comparison_id": "upenn_gbm_00013_seed0_c16_k20_vs_k40",
+        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
+        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16"
+      },
+      "rationale": "Select the controlled k=20 and k=40 variants.",
+      "step_id": "select_k20_k40"
+    },
+    {
+      "action": "set_side_by_side_view",
+      "parameters": {
+        "layout": "side_by_side",
+        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
+        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16",
+        "title": "UPENN-GBM-00013 seed 0 C16 k20 vs k40"
+      },
+      "rationale": "Display the matched variants side by side in CytoCave.",
+      "step_id": "display_side_by_side"
+    },
+    {
+      "action": "summarize_topology_differences",
+      "parameters": {
+        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
+        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16",
+        "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta"
+      },
+      "rationale": "Ask the approved endpoint for deterministic topology-difference summary.",
+      "step_id": "summarize_topology"
+    },
+    {
+      "action": "export_session",
+      "parameters": {
+        "export_path": "planner_runs/upenn_gbm_00013_k20_k40/session_export.json",
+        "include_catalog_refs": true,
+        "include_plan": true
+      },
+      "rationale": "Export approved session state and catalog references.",
+      "step_id": "export_results"
+    }
+  ]
+}
