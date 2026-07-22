@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -9,9 +10,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from exporters.deepcytocave.catalog import load_catalog
+from exporters.deepcytocave.catalog import MissingFixedParameterError, load_catalog
 from exporters.deepcytocave.planner import (
     ActionRegistry,
+    DEFAULT_COMPARISON_REF,
     FakeRestClient,
     PlanApprovalError,
     PlanValidationError,
@@ -27,6 +29,9 @@ from exporters.deepcytocave.planner import (
 CATALOG_PATH = REPO_ROOT / "catalog.json"
 GOLD_PLAN_PATH = REPO_ROOT / "tests" / "fixtures" / "deepcytocave_planner" / "gold_primary_plan.json"
 CYTOCAVE_FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "deepcytocave_live"
+LEFT_VARIANT_ID = "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16"
+RIGHT_VARIANT_ID = "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16"
+OTHER_VARIANT_ID = "UPENN-GBM-00013_11__n21760__max64000__s1729__k80__c16"
 
 
 def test_primary_gold_plan_validates_and_matches_expected_variants() -> None:
@@ -40,6 +45,89 @@ def test_primary_gold_plan_validates_and_matches_expected_variants() -> None:
     assert validated.comparison.confounds == {}
     assert validated.comparison.left_variant.variant_id.endswith("__k20__c16")
     assert validated.comparison.right_variant.variant_id.endswith("__k40__c16")
+    assert validated.action_parameters["select_k20_k40"]["left_variant_id"] == LEFT_VARIANT_ID
+    assert validated.action_parameters["select_k20_k40"]["right_variant_id"] == RIGHT_VARIANT_ID
+
+
+def test_preferred_gold_plan_does_not_require_model_generated_variant_ids_or_paths() -> None:
+    plan_text = GOLD_PLAN_PATH.read_text(encoding="utf-8")
+    plan = parse_plan_json(plan_text)
+
+    assert "left_variant_id" not in plan_text
+    assert "right_variant_id" not in plan_text
+    assert "export_path" not in plan_text
+    assert not re.search(r"UPENN-GBM-\d+_11__n\d+__max\d+__s\d+__k\d+__c\d+", plan_text)
+    assert all(step.parameters.get("comparison_ref") == DEFAULT_COMPARISON_REF for step in plan.steps)
+
+
+def test_symbolic_comparison_references_resolve_to_exact_catalog_records() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    plan = parse_plan_json(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+
+    validated = validate_plan(plan, catalog)
+
+    assert validated.comparison.left_variant.variant_id == LEFT_VARIANT_ID
+    assert validated.comparison.right_variant.variant_id == RIGHT_VARIANT_ID
+    assert validated.action_parameters["display_side_by_side"]["comparison_ref"] == DEFAULT_COMPARISON_REF
+    assert validated.action_parameters["display_side_by_side"]["left_variant_id"] == LEFT_VARIANT_ID
+    assert validated.action_parameters["display_side_by_side"]["right_variant_id"] == RIGHT_VARIANT_ID
+
+
+def test_later_action_cannot_swap_in_different_legacy_pair() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    payload = json.loads(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+    payload["steps"][1]["parameters"]["left_variant_id"] = LEFT_VARIANT_ID
+    payload["steps"][1]["parameters"]["right_variant_id"] = OTHER_VARIANT_ID
+
+    with pytest.raises(PlanValidationError, match="expected"):
+        validate_plan(parse_plan_json(json.dumps(payload)), catalog)
+
+
+def test_legacy_full_ids_are_accepted_only_when_they_match_resolved_pair() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    payload = json.loads(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+    payload["steps"][0]["parameters"]["left_variant_id"] = LEFT_VARIANT_ID
+    payload["steps"][0]["parameters"]["right_variant_id"] = RIGHT_VARIANT_ID
+
+    with pytest.warns(DeprecationWarning, match="deprecated legacy variant IDs"):
+        validated = validate_plan(parse_plan_json(json.dumps(payload)), catalog)
+
+    assert validated.action_parameters["select_k20_k40"]["left_variant_id"] == LEFT_VARIANT_ID
+    assert validated.action_parameters["select_k20_k40"]["right_variant_id"] == RIGHT_VARIANT_ID
+
+
+def test_unknown_symbolic_comparison_ref_is_rejected() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    payload = json.loads(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+    payload["steps"][1]["parameters"]["comparison_ref"] = "alternate_pair"
+
+    with pytest.raises(PlanValidationError, match="unknown comparison_ref"):
+        validate_plan(parse_plan_json(json.dumps(payload)), catalog)
+
+
+def test_catalog_resolution_does_not_construct_canonical_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    import exporters.deepcytocave.catalog as catalog_module
+
+    catalog = load_catalog(CATALOG_PATH)
+    plan = parse_plan_json(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+
+    def fail_if_called(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("validation must use existing catalog records")
+
+    monkeypatch.setattr(catalog_module, "format_variant_id", fail_if_called)
+
+    validated = validate_plan(plan, catalog)
+
+    assert validated.comparison.left_variant.variant_id == LEFT_VARIANT_ID
+
+
+def test_missing_fixed_parameters_raise_typed_resolution_error() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    payload = json.loads(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
+    payload["comparison_request"]["fixed_parameters"] = {"seed": 0}
+
+    with pytest.raises(MissingFixedParameterError):
+        catalog.find_matched_comparison_request(parse_plan_json(json.dumps(payload)).comparison_request)
 
 
 def test_primary_prompt_executes_end_to_end_with_approval_and_logs(tmp_path: Path) -> None:
@@ -147,6 +235,7 @@ def test_invalid_variant_reference_fails_safely() -> None:
     catalog = load_catalog(CATALOG_PATH)
     payload = json.loads(GOLD_PLAN_PATH.read_text(encoding="utf-8"))
     payload["steps"][0]["parameters"]["left_variant_id"] = "missing"
+    payload["steps"][0]["parameters"]["right_variant_id"] = RIGHT_VARIANT_ID
 
     with pytest.raises(PlanValidationError, match="unknown variant|expected"):
         validate_plan(parse_plan_json(json.dumps(payload)), catalog)

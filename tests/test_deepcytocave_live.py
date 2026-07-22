@@ -22,12 +22,15 @@ from exporters.deepcytocave.planner import (
 )
 from exporters.deepcytocave.cytocave_live import (
     ApprovedCytoCaveClient,
+    CytoCaveMappingError,
     CytoCaveResponseError,
     build_compare_request,
     compute_topology_comparison,
+    expected_cytocave_subject_id,
     parse_export_response,
     parse_session_state_response,
     resolve_cytocave_comparison,
+    resolve_cytocave_variant,
     validate_base_url,
 )
 
@@ -54,6 +57,11 @@ def primary_comparison():
 
 
 def test_variant_reference_translation_and_compare_request_are_deterministic() -> None:
+    plan_text = GOLD_PLAN_PATH.read_text(encoding="utf-8")
+    assert "subjectID" not in plan_text
+    assert "datasetFolder" not in plan_text
+    assert "lookupTableId" not in plan_text
+
     resolved = resolve_cytocave_comparison(
         primary_comparison(),
         export_roots=(CYTOCAVE_FIXTURE_ROOT,),
@@ -70,6 +78,38 @@ def test_variant_reference_translation_and_compare_request_are_deterministic() -
         "syncOrientation": True,
         "orientationSource": "left",
     }
+    assert expected_cytocave_subject_id(primary_comparison().left_variant) == payload["left"]["subjectID"]
+
+
+def test_mapping_error_reports_roots_and_inspected_indexes(tmp_path: Path) -> None:
+    missing_root = tmp_path / "missing_exports"
+    wrong_root = tmp_path / "wrong_exports"
+    wrong_index_dir = wrong_root / "demo_export" / "data" / "WRONG_DATASET"
+    wrong_index_dir.mkdir(parents=True)
+    (wrong_index_dir / "index.txt").write_text(
+        "subjectID,network,topology\n"
+        "not-the-primary-subject,network.csv,topology.csv\n",
+        encoding="utf-8",
+    )
+    (wrong_root / "demo_export" / "data" / "LookupTable_wrong.csv").write_text(
+        "label;name\n1;fixture\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(CytoCaveMappingError) as excinfo:
+        resolve_cytocave_variant(
+            primary_comparison().left_variant,
+            export_roots=(missing_root, wrong_root),
+        )
+
+    message = str(excinfo.value)
+    assert "canonical_variant_id='UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16'" in message
+    assert "expected_subject_id='UPENN-GBM-00013_11__n21760_s0_k20'" in message
+    assert missing_root.as_posix() in message
+    assert wrong_root.as_posix() in message
+    assert (wrong_index_dir / "index.txt").as_posix() in message
+    assert "WRONG_DATASET" in message
+    assert "repo_root/deepcytocave_exports" in message
 
 
 def test_topology_comparison_writes_json_and_csv(tmp_path: Path) -> None:

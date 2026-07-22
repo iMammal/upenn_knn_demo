@@ -74,13 +74,26 @@ def gold_plan_json() -> str:
 
 def primary_catalog_context() -> dict[str, object]:
     catalog = load_catalog(CATALOG_PATH)
+    comparison = catalog.find_matched_comparison(
+        "UPENN-GBM-00013",
+        "knn_k",
+        20,
+        40,
+        {
+            "node_count": 21760,
+            "requested_max_nodes": 64000,
+            "seed": 0,
+            "kmeans_cluster_count": 16,
+        },
+    )
     return {
         "case_id": "UPENN-GBM-00013",
-        "available_variants": [
-            variant.variant_id
-            for variant in catalog.list_variants("UPENN-GBM-00013")
-            if variant.parameters.seed == 0 and variant.parameters.kmeans_cluster_count == 16
-        ],
+        "comparison_ref": "primary_comparison",
+        "differing_parameter": comparison.differing_parameter,
+        "available_values": {
+            comparison.differing_parameter: [comparison.left_value, comparison.right_value],
+        },
+        "fixed_parameters": comparison.fixed_parameters,
     }
 
 
@@ -164,6 +177,20 @@ def test_fake_provider_receives_exact_prompt_from_existing_builder() -> None:
     adapter.generate_plan(PRIMARY_PROMPT, catalog_context, session_state)
 
     assert provider.prompts == [expected_prompt]
+
+
+def test_prompt_asks_for_symbolic_refs_not_variant_ids_or_paths() -> None:
+    prompt = build_planner_prompt(
+        PRIMARY_PROMPT,
+        primary_catalog_context(),
+        {"selected_variant_ids": []},
+    )
+
+    assert "scientific comparison intent" in prompt
+    assert "comparison_ref 'primary_comparison'" in prompt
+    assert "do not include left_variant_id or right_variant_id" in prompt
+    assert "Do not invent filenames" in prompt
+    assert "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16" not in prompt
 
 
 def test_adapter_generates_proposal_but_never_executes_plan(monkeypatch: pytest.MonkeyPatch) -> None:

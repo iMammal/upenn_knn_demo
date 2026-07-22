@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -47,6 +48,7 @@ from exporters.deepcytocave.cytocave_live import (
 
 
 PLAN_SCHEMA_VERSION = "0.1"
+DEFAULT_COMPARISON_REF = "primary_comparison"
 PRIMARY_PROMPT = (
     "Compare k=20 and k=40 for UPENN-GBM-00013 while holding seed and cluster "
     "count constant, display them side by side, summarize topology differences, "
@@ -124,16 +126,39 @@ class Plan(PlannerModel):
 
 
 class SelectVariantsParams(PlannerModel):
-    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
-    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
-    comparison_id: str = Field(..., description="Stable comparison identifier for CytoCave session state.")
+    comparison_ref: str = Field(
+        default=DEFAULT_COMPARISON_REF,
+        description="Symbolic reference to the validated Plan.comparison_request.",
+    )
+    comparison_id: str = Field(
+        default=DEFAULT_COMPARISON_REF,
+        description="Stable local comparison identifier; not a filename, path, subject ID, or dataset ID.",
+    )
+    left_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved left variant.",
+    )
+    right_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved right variant.",
+    )
 
 
 class SetSideBySideViewParams(PlannerModel):
-    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
-    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
+    comparison_ref: str = Field(
+        default=DEFAULT_COMPARISON_REF,
+        description="Symbolic reference to the validated Plan.comparison_request.",
+    )
+    left_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved left variant.",
+    )
+    right_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved right variant.",
+    )
     layout: str = Field(default="side_by_side", description="Visualization layout name.")
-    title: str = Field(..., description="Human-readable view title.")
+    title: str | None = Field(default=None, description="Human-readable view title.")
 
     @field_validator("layout")
     def _layout_must_be_side_by_side(cls, value: str) -> str:
@@ -143,15 +168,32 @@ class SetSideBySideViewParams(PlannerModel):
 
 
 class SummarizeTopologyParams(PlannerModel):
-    left_variant_id: str = Field(..., description="Left VariantRecord.variant_id.")
-    right_variant_id: str = Field(..., description="Right VariantRecord.variant_id.")
-    summary_id: str = Field(..., description="Stable summary identifier for the session.")
+    comparison_ref: str = Field(
+        default=DEFAULT_COMPARISON_REF,
+        description="Symbolic reference to the validated Plan.comparison_request.",
+    )
+    summary_id: str = Field(
+        default=f"{DEFAULT_COMPARISON_REF}_topology_delta",
+        description="Stable local summary identifier; not a filename, path, subject ID, or dataset ID.",
+    )
+    left_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved left variant.",
+    )
+    right_variant_id: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. If supplied, it must match the catalog-resolved right variant.",
+    )
 
 
 class ExportSessionParams(PlannerModel):
-    export_path: str = Field(
-        ...,
-        description="Approved relative export path for the session export JSON.",
+    comparison_ref: str = Field(
+        default=DEFAULT_COMPARISON_REF,
+        description="Symbolic reference to the validated Plan.comparison_request.",
+    )
+    export_path: str | None = Field(
+        default=None,
+        description="Deprecated legacy field. Execution writes artifacts under the approved run_dir.",
     )
     include_plan: bool = Field(default=True, description="Include validated plan reference in export.")
     include_catalog_refs: bool = Field(default=True, description="Include selected catalog variant IDs.")
@@ -287,7 +329,12 @@ def build_planner_prompt(goal: str, catalog_context: dict[str, Any], session_sta
         "You are a constrained DeepCytoCave planner. Return only JSON that validates "
         "against the supplied Plan schema. Do not include markdown, prose, code, shell "
         "commands, Python, or arbitrary URLs. The executor can only run allow-listed "
-        "actions. CytoCave remains the source of visualization state. Use temperature 0.\n\n"
+        "actions. Specify scientific comparison intent in comparison_request using "
+        "catalog-visible values. Do not invent filenames, filesystem paths, canonical "
+        "variant IDs, dataset folder names, lookup table IDs, or CytoCave subject IDs. "
+        f"For action parameters, refer to the validated pair with comparison_ref "
+        f"{DEFAULT_COMPARISON_REF!r}; do not include left_variant_id or right_variant_id. "
+        "CytoCave remains the source of visualization state. Use temperature 0.\n\n"
         f"Goal:\n{goal}\n\n"
         f"Catalog context JSON:\n{deterministic_json(catalog_context)}\n"
         f"Current session state JSON:\n{deterministic_json(session_state)}\n"
@@ -334,11 +381,13 @@ def validate_plan(
         spec = registry.get(step.action)
         params = parse_action_parameters(spec, step.parameters)
         params_data = model_to_data(params)
-        validate_variant_references(params_data, catalog)
-        validate_step_matches_comparison(step.action, params_data, comparison)
+        validate_comparison_ref(step.action, params_data)
+        validate_legacy_variant_pair(step.action, params_data, catalog, comparison)
         if step.action == "export_session":
-            validate_export_path(str(params_data["export_path"]), context)
-        action_parameters[step.step_id] = params_data
+            export_path = params_data.get("export_path")
+            if export_path is not None:
+                validate_export_path(str(export_path), context)
+        action_parameters[step.step_id] = canonicalize_action_parameters(step.action, params_data, comparison)
         if spec.required:
             seen_required.add(step.action)
         else:
@@ -552,8 +601,6 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
             "kmeans_cluster_count": 16,
         },
     )
-    left_id = comparison.left_variant.variant_id
-    right_id = comparison.right_variant.variant_id
     return Plan(
         goal=PRIMARY_PROMPT,
         comparison_request=ComparisonRequest(
@@ -573,9 +620,7 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
                 step_id="select_k20_k40",
                 action="select_variants",
                 parameters={
-                    "left_variant_id": left_id,
-                    "right_variant_id": right_id,
-                    "comparison_id": "upenn_gbm_00013_seed0_c16_k20_vs_k40",
+                    "comparison_ref": DEFAULT_COMPARISON_REF,
                 },
                 rationale="Select the controlled k=20 and k=40 variants.",
             ),
@@ -583,8 +628,7 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
                 step_id="display_side_by_side",
                 action="set_side_by_side_view",
                 parameters={
-                    "left_variant_id": left_id,
-                    "right_variant_id": right_id,
+                    "comparison_ref": DEFAULT_COMPARISON_REF,
                     "layout": "side_by_side",
                     "title": "UPENN-GBM-00013 seed 0 C16 k20 vs k40",
                 },
@@ -594,8 +638,7 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
                 step_id="summarize_topology",
                 action="summarize_topology_differences",
                 parameters={
-                    "left_variant_id": left_id,
-                    "right_variant_id": right_id,
+                    "comparison_ref": DEFAULT_COMPARISON_REF,
                     "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta",
                 },
                 rationale="Compute a deterministic local topology-difference summary from catalog-resolved files.",
@@ -604,7 +647,7 @@ def primary_gold_plan(catalog: Catalog, *, export_path: str) -> Plan:
                 step_id="export_results",
                 action="export_session",
                 parameters={
-                    "export_path": export_path,
+                    "comparison_ref": DEFAULT_COMPARISON_REF,
                     "include_plan": True,
                     "include_catalog_refs": True,
                 },
@@ -623,13 +666,48 @@ def parse_action_parameters(spec: ActionSpec, parameters: dict[str, Any]) -> Pla
         raise PlanValidationError(f"invalid parameters for action {spec.name!r}: {exc}") from exc
 
 
+def validate_comparison_ref(action: str, parameters: dict[str, Any]) -> None:
+    comparison_ref = parameters.get("comparison_ref", DEFAULT_COMPARISON_REF)
+    if comparison_ref != DEFAULT_COMPARISON_REF:
+        raise PlanValidationError(
+            f"action {action!r} references unknown comparison_ref {comparison_ref!r}; "
+            f"expected {DEFAULT_COMPARISON_REF!r}"
+        )
+
+
 def validate_variant_references(parameters: dict[str, Any], catalog: Catalog) -> None:
     for key, value in parameters.items():
-        if key.endswith("variant_id"):
+        if key.endswith("variant_id") and value is not None:
             try:
                 catalog.describe_variant(str(value))
             except VariantNotFoundError as exc:
                 raise PlanValidationError(f"{key} references unknown variant {value!r}") from exc
+
+
+def validate_legacy_variant_pair(
+    action: str,
+    parameters: dict[str, Any],
+    catalog: Catalog,
+    comparison: ComparisonResult,
+) -> None:
+    left = parameters.get("left_variant_id")
+    right = parameters.get("right_variant_id")
+    if left is None and right is None:
+        return
+    if left is None or right is None:
+        raise PlanValidationError(
+            f"action {action!r} must not provide only one legacy variant ID"
+        )
+    validate_variant_references(parameters, catalog)
+    validate_step_matches_comparison(action, parameters, comparison)
+    warnings.warn(
+        (
+            f"action {action!r} uses deprecated legacy variant IDs; "
+            "validated execution will use the catalog-resolved comparison instead"
+        ),
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def validate_step_matches_comparison(
@@ -645,6 +723,33 @@ def validate_step_matches_comparison(
         raise PlanValidationError(
             f"action {action!r} references variants {sorted(present)}, expected {sorted(expected)}"
         )
+
+
+def canonicalize_action_parameters(
+    action: str,
+    parameters: dict[str, Any],
+    comparison: ComparisonResult,
+) -> dict[str, Any]:
+    canonical = {
+        key: value
+        for key, value in parameters.items()
+        if value is not None and key not in {"left_variant_id", "right_variant_id"}
+    }
+    canonical["comparison_ref"] = DEFAULT_COMPARISON_REF
+    if action in {"select_variants", "set_side_by_side_view", "summarize_topology_differences"}:
+        canonical["left_variant_id"] = comparison.left_variant.variant_id
+        canonical["right_variant_id"] = comparison.right_variant.variant_id
+    if action == "select_variants":
+        canonical.setdefault("comparison_id", DEFAULT_COMPARISON_REF)
+    if action == "set_side_by_side_view":
+        canonical.setdefault(
+            "title",
+            (
+                f"{comparison.case_id} "
+                f"{comparison.differing_parameter} {comparison.left_value} vs {comparison.right_value}"
+            ),
+        )
+    return canonical
 
 
 def validate_export_path(export_path: str, context: ValidationContext) -> None:

@@ -18,9 +18,7 @@
     {
       "action": "select_variants",
       "parameters": {
-        "comparison_id": "upenn_gbm_00013_seed0_c16_k20_vs_k40",
-        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
-        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16"
+        "comparison_ref": "primary_comparison"
       },
       "rationale": "Select the controlled k=20 and k=40 variants.",
       "step_id": "select_k20_k40"
@@ -28,9 +26,8 @@
     {
       "action": "set_side_by_side_view",
       "parameters": {
+        "comparison_ref": "primary_comparison",
         "layout": "side_by_side",
-        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
-        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16",
         "title": "UPENN-GBM-00013 seed 0 C16 k20 vs k40"
       },
       "rationale": "Display the matched variants side by side in CytoCave.",
@@ -39,8 +36,7 @@
     {
       "action": "summarize_topology_differences",
       "parameters": {
-        "left_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16",
-        "right_variant_id": "UPENN-GBM-00013_11__n21760__max64000__s0__k40__c16",
+        "comparison_ref": "primary_comparison",
         "summary_id": "upenn_gbm_00013_seed0_c16_topology_delta"
       },
       "rationale": "Compute a deterministic local topology-difference summary from catalog-resolved files.",
@@ -49,7 +45,7 @@
     {
       "action": "export_session",
       "parameters": {
-        "export_path": "planner_runs/upenn_gbm_00013_k20_k40/session_export.json",
+        "comparison_ref": "primary_comparison",
         "include_catalog_refs": true,
         "include_plan": true
       },

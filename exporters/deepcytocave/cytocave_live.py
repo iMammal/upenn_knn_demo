@@ -330,12 +330,21 @@ def resolve_cytocave_variant(
     export_roots: tuple[Path, ...] = (Path("deepcytocave_exports"),),
 ) -> CytoCaveVariantReference:
     expected_subject = expected_cytocave_subject_id(variant)
+    searched_roots: list[str] = []
+    inspected_index_files: list[str] = []
+    inspected_datasets: list[str] = []
     for export_root in export_roots:
+        searched_roots.append(export_root.as_posix())
         if not export_root.exists():
             continue
         for index_path in sorted(export_root.glob("*/data/*/index.txt")):
+            inspected_index_files.append(index_path.as_posix())
             data_dir = index_path.parents[1]
             dataset_folder = index_path.parent.name
+            lookup_table_id = lookup_table_id_for_diagnostics(data_dir)
+            inspected_datasets.append(
+                f"{dataset_folder} (lookupTableId={lookup_table_id})"
+            )
             rows = read_index_rows(index_path)
             for row in rows:
                 if row["subjectID"] != expected_subject:
@@ -349,15 +358,41 @@ def resolve_cytocave_variant(
                     network_file=row["network"],
                     export_root=index_path.parents[2].as_posix(),
                 )
-    raise CytoCaveMappingError(
-        f"Could not resolve CytoCave mapping for {variant.variant_id!r}; "
-        f"expected subjectID {expected_subject!r} in export index files"
+    raise_cytocave_mapping_error(
+        variant=variant,
+        expected_subject=expected_subject,
+        searched_roots=searched_roots,
+        inspected_index_files=inspected_index_files,
+        inspected_datasets=inspected_datasets,
     )
 
 
 def expected_cytocave_subject_id(variant: VariantRecord) -> str:
     params = variant.parameters
     return f"{params.case_id}__n{params.node_count}_s{params.seed}_k{params.knn_k}"
+
+
+def raise_cytocave_mapping_error(
+    *,
+    variant: VariantRecord,
+    expected_subject: str,
+    searched_roots: list[str],
+    inspected_index_files: list[str],
+    inspected_datasets: list[str],
+) -> None:
+    roots = ", ".join(searched_roots) if searched_roots else "(none)"
+    indexes = ", ".join(inspected_index_files) if inspected_index_files else "(none)"
+    datasets = ", ".join(inspected_datasets) if inspected_datasets else "(none)"
+    raise CytoCaveMappingError(
+        "Could not resolve CytoCave mapping. "
+        f"canonical_variant_id={variant.variant_id!r}; "
+        f"expected_subject_id={expected_subject!r}; "
+        f"export_roots_searched=[{roots}]; "
+        f"index_files_inspected=[{indexes}]; "
+        f"datasets_inspected=[{datasets}]. "
+        "Check that the notebook or script passes repo_root/deepcytocave_exports, "
+        "that the export root contains */data/*/index.txt, and that the index has the expected subjectID."
+    )
 
 
 def read_index_rows(index_path: Path) -> list[dict[str, str]]:
@@ -374,6 +409,13 @@ def resolve_lookup_table_id(data_dir: Path) -> str:
         raise CytoCaveMappingError(f"{data_dir} must contain exactly one LookupTable_*.csv")
     name = candidates[0].name
     return name[len("LookupTable_") : -len(".csv")]
+
+
+def lookup_table_id_for_diagnostics(data_dir: Path) -> str:
+    try:
+        return resolve_lookup_table_id(data_dir)
+    except CytoCaveMappingError as exc:
+        return f"unresolved: {exc}"
 
 
 def build_compare_request(resolved: ResolvedCytoCaveComparison) -> CytoCaveCompareRequest:

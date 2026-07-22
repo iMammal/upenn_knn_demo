@@ -102,6 +102,10 @@ class AmbiguousComparisonError(CatalogError):
     """Raised when a comparison request matches multiple controlled pairs."""
 
 
+class MissingFixedParameterError(AmbiguousComparisonError):
+    """Raised when a comparison needs additional fixed parameters to resolve exactly."""
+
+
 class ConfoundedComparisonError(CatalogError):
     """Raised when a comparison changes variables other than the requested one."""
 
@@ -458,6 +462,10 @@ class Catalog(CatalogModel):
 
         left_value = normalize_parameter_value(differing, request.left_value)
         right_value = normalize_parameter_value(differing, request.right_value)
+        if left_value == right_value:
+            raise InvalidComparisonParameterError(
+                f"left_value and right_value must differ for {differing!r}"
+            )
         candidates = [variant for variant in self.variants if variant.case_id == resolved_case_id]
         if not candidates:
             raise VariantNotFoundError(f"No variants found for case_id={request.case_id!r}")
@@ -525,9 +533,17 @@ class Catalog(CatalogModel):
         if not pairs:
             raise VariantNotFoundError("No comparison pair matched the request")
         if len(pairs) > 1:
-            raise AmbiguousComparisonError(
-                f"Comparison matched {len(pairs)} variant pairs. Add fixed_parameters for "
-                "node_count, requested_max_nodes, seed, and kmeans_cluster_count as needed."
+            required = sorted(
+                {
+                    name
+                    for pair in pairs
+                    for name in pair.fixed_parameters
+                    if name not in fixed and name not in {"case_id", differing}
+                }
+            )
+            suggestion = ", ".join(required) or "additional experimental parameters"
+            raise MissingFixedParameterError(
+                f"Comparison matched {len(pairs)} variant pairs. Add fixed_parameters for {suggestion}."
             )
         return pairs[0]
 

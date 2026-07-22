@@ -202,6 +202,17 @@ narrow model-provider interface, normalizes raw model text, parses the existing
 `Plan` model, and can call the existing `validate_plan` entry point. It never
 approves or executes a plan and never calls CytoCave.
 
+The model proposes scientific intent in `comparison_request`: case ID,
+differing parameter, left/right values, and fixed experimental parameters.
+The catalog resolves the exact `VariantRecord` objects deterministically.
+Action parameters should refer to that validated pair with
+`comparison_ref="primary_comparison"` and must not invent canonical variant
+IDs, filenames, filesystem paths, dataset folders, lookup table IDs, or
+CytoCave subject IDs. Legacy plans that include `left_variant_id` and
+`right_variant_id` are accepted only when they exactly match the resolved pair;
+validation emits a deprecation warning and canonicalizes execution parameters
+from catalog records.
+
 The adapter itself uses only the Python standard library for local Ollama HTTP
 calls. Install notebook-facing tools separately when needed:
 
@@ -227,12 +238,24 @@ from exporters.deepcytocave.jupyter_ai_adapter import JupyterAIPlannerAdapter
 from exporters.deepcytocave.planner import PRIMARY_PROMPT
 
 catalog = load_catalog("catalog.json")
+comparison = catalog.find_matched_comparison(
+    "UPENN-GBM-00013",
+    "knn_k",
+    20,
+    40,
+    {
+        "node_count": 21760,
+        "requested_max_nodes": 64000,
+        "seed": 0,
+        "kmeans_cluster_count": 16,
+    },
+)
 catalog_context = {
     "case_id": "UPENN-GBM-00013",
-    "available_variants": [
-        v.variant_id for v in catalog.list_variants("UPENN-GBM-00013")
-        if v.parameters.seed == 0 and v.parameters.kmeans_cluster_count == 16
-    ],
+    "comparison_ref": "primary_comparison",
+    "differing_parameter": comparison.differing_parameter,
+    "available_values": {comparison.differing_parameter: [comparison.left_value, comparison.right_value]},
+    "fixed_parameters": comparison.fixed_parameters,
 }
 
 adapter = JupyterAIPlannerAdapter()
