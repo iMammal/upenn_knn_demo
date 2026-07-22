@@ -211,8 +211,10 @@ pip install jupyter-ai jupyter-ai-magics
 
 Local model defaults:
 
-- `DEEPCYTOCAVE_MODEL=ollama:deepseek-r1:14b`
+- `DEEPCYTOCAVE_MODEL=ollama:deepseek-r1:8b`
 - `OLLAMA_HOST=http://127.0.0.1:11434`
+- `DEEPCYTOCAVE_MODEL_TIMEOUT_SECONDS=60` for normal adapter use; the optional
+  local model smoke test defaults to 300 seconds when this variable is unset.
 
 Only `localhost` and `127.0.0.1` model hosts are accepted by default; embedded
 credentials, URL paths, queries, fragments, and remote hosts are rejected.

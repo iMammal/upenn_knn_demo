@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from exporters.deepcytocave.catalog import load_catalog
 from exporters.deepcytocave.jupyter_ai_adapter import (
     DEFAULT_DEEPCYTOCAVE_MODEL,
+    DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR,
     EmptyModelResponseError,
     FakePlannerModelProvider,
     InvalidPlanJSONError,
@@ -21,17 +22,50 @@ from exporters.deepcytocave.jupyter_ai_adapter import (
     LocalModelEndpointError,
     MalformedModelResponseError,
     ModelInvocationError,
+    OPTIONAL_OLLAMA_SMOKE_TIMEOUT_SECONDS,
     OllamaPlannerModelProvider,
     UnregisteredActionError,
+    plan_model_json_schema,
     normalize_model_response,
     response_digest,
+    resolve_model_timeout_seconds,
     validate_local_model_host,
 )
-from exporters.deepcytocave.planner import PRIMARY_PROMPT, build_planner_prompt
+from exporters.deepcytocave.planner import PRIMARY_PROMPT, Plan, build_planner_prompt
 
 
 CATALOG_PATH = REPO_ROOT / "catalog.json"
 GOLD_PLAN_PATH = REPO_ROOT / "tests" / "fixtures" / "deepcytocave_planner" / "gold_primary_plan.json"
+
+
+class FakeOllamaResponse:
+    def __init__(self, payload: dict[str, object], *, status: int = 200) -> None:
+        self.payload = payload
+        self.status = status
+
+    def __enter__(self) -> "FakeOllamaResponse":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:  # noqa: ANN001
+        return None
+
+    def read(self) -> bytes:
+        return json.dumps(self.payload).encode("utf-8")
+
+
+class RecordingOllamaOpener:
+    def __init__(self, payload: dict[str, object] | None = None, *, error: Exception | None = None) -> None:
+        self.payload = payload or {}
+        self.error = error
+        self.requests: list[object] = []
+        self.timeouts: list[float] = []
+
+    def open(self, request, timeout: float):  # noqa: ANN001, ANN201
+        self.requests.append(request)
+        self.timeouts.append(timeout)
+        if self.error is not None:
+            raise self.error
+        return FakeOllamaResponse(self.payload)
 
 
 def gold_plan_json() -> str:
@@ -178,6 +212,84 @@ def test_response_digest_is_deterministic() -> None:
     assert response_digest(raw) != response_digest(raw + "\n")
 
 
+def test_default_local_model_uses_installed_smoke_target() -> None:
+    assert DEFAULT_DEEPCYTOCAVE_MODEL == "ollama:deepseek-r1:8b"
+
+
+def test_ollama_timeout_configuration_uses_env_and_explicit_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR, "123.5")
+
+    provider = OllamaPlannerModelProvider()
+    explicit_provider = OllamaPlannerModelProvider(timeout_seconds=17)
+
+    assert provider.timeout_seconds == 123.5
+    assert explicit_provider.timeout_seconds == 17.0
+
+
+def test_optional_ollama_smoke_timeout_defaults_to_300_seconds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR, raising=False)
+
+    timeout = resolve_model_timeout_seconds(None, OPTIONAL_OLLAMA_SMOKE_TIMEOUT_SECONDS)
+
+    assert timeout == 300.0
+
+
+def test_ollama_generate_payload_requests_schema_and_deterministic_options() -> None:
+    response_payload = {
+        "response": gold_plan_json(),
+        "total_duration": 101,
+        "load_duration": 202,
+        "prompt_eval_count": 11,
+        "prompt_eval_duration": 303,
+        "eval_count": 22,
+        "eval_duration": 404,
+        "done_reason": "stop",
+    }
+    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=9)
+    opener = RecordingOllamaOpener(response_payload)
+    provider._opener = opener  # noqa: SLF001
+
+    response = provider.generate("local prompt")
+
+    assert response == gold_plan_json()
+    assert opener.timeouts == [9.0]
+    payload = json.loads(opener.requests[0].data.decode("utf-8"))  # type: ignore[attr-defined]
+    assert payload["model"] == "deepseek-r1:8b"
+    assert payload["prompt"] == "local prompt"
+    assert payload["stream"] is False
+    expected_schema = Plan.model_json_schema() if hasattr(Plan, "model_json_schema") else plan_model_json_schema()
+    assert payload["format"] == expected_schema
+    assert payload["think"] is False
+    assert payload["keep_alive"] == "10m"
+    assert payload["options"] == {"temperature": 0}
+    assert provider.last_diagnostics is not None
+    assert provider.last_diagnostics.as_dict() == {
+        "total_duration": 101,
+        "load_duration": 202,
+        "prompt_eval_count": 11,
+        "prompt_eval_duration": 303,
+        "eval_count": 22,
+        "eval_duration": 404,
+        "done_reason": "stop",
+    }
+
+
+def test_ollama_timeout_error_reports_context_without_prompt() -> None:
+    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=1.5)
+    provider._opener = RecordingOllamaOpener(error=TimeoutError("do not leak transport detail"))  # noqa: SLF001
+
+    with pytest.raises(ModelInvocationError) as excinfo:
+        provider.generate("sensitive planner prompt")
+
+    message = str(excinfo.value)
+    assert "deepseek-r1:8b" in message
+    assert "1.5 seconds" in message
+    assert "http://127.0.0.1:11434" in message
+    assert "awaiting model generation" in message
+    assert "sensitive planner prompt" not in message
+    assert "do not leak transport detail" not in message
+
+
 def test_local_endpoint_validation_accepts_localhost_and_loopback() -> None:
     assert validate_local_model_host("http://localhost:11434") == "http://localhost:11434"
     assert validate_local_model_host("http://127.0.0.1:11434") == "http://127.0.0.1:11434"
@@ -197,7 +309,10 @@ def test_local_endpoint_validation_rejects_remote_hosts() -> None:
     reason="set DEEPCYTOCAVE_MODEL_TESTS=1 to run the local Ollama planner smoke test",
 )
 def test_optional_ollama_model_smoke_returns_typed_plan() -> None:
-    provider = OllamaPlannerModelProvider(model_name=os.environ.get("DEEPCYTOCAVE_MODEL", DEFAULT_DEEPCYTOCAVE_MODEL))
+    provider = OllamaPlannerModelProvider(
+        model_name=os.environ.get("DEEPCYTOCAVE_MODEL", DEFAULT_DEEPCYTOCAVE_MODEL),
+        timeout_seconds=resolve_model_timeout_seconds(None, OPTIONAL_OLLAMA_SMOKE_TIMEOUT_SECONDS),
+    )
     adapter = JupyterAIPlannerAdapter(provider=provider)
 
     plan = adapter.generate_plan(

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -27,9 +29,23 @@ from exporters.deepcytocave.planner import (
 
 
 DEEPCYTOCAVE_MODEL_ENV_VAR = "DEEPCYTOCAVE_MODEL"
+DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR = "DEEPCYTOCAVE_MODEL_TIMEOUT_SECONDS"
 OLLAMA_HOST_ENV_VAR = "OLLAMA_HOST"
-DEFAULT_DEEPCYTOCAVE_MODEL = "ollama:deepseek-r1:14b"
+DEFAULT_DEEPCYTOCAVE_MODEL = "ollama:deepseek-r1:8b"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_TIMEOUT_SECONDS = 60.0
+OPTIONAL_OLLAMA_SMOKE_TIMEOUT_SECONDS = 300.0
+OLLAMA_KEEP_ALIVE = "10m"
+
+OLLAMA_DIAGNOSTIC_KEYS = (
+    "total_duration",
+    "load_duration",
+    "prompt_eval_count",
+    "prompt_eval_duration",
+    "eval_count",
+    "eval_duration",
+    "done_reason",
+)
 
 
 class JupyterAIAdapterError(Exception):
@@ -87,6 +103,22 @@ class PlannerProposal:
     model_name: str
 
 
+@dataclass(frozen=True)
+class OllamaGenerationDiagnostics:
+    """Non-sensitive Ollama timing/token metadata from a completed generation."""
+
+    total_duration: int | None = None
+    load_duration: int | None = None
+    prompt_eval_count: int | None = None
+    prompt_eval_duration: int | None = None
+    eval_count: int | None = None
+    eval_duration: int | None = None
+    done_reason: str | None = None
+
+    def as_dict(self) -> dict[str, int | str]:
+        return {key: value for key, value in self.__dict__.items() if value is not None}
+
+
 class FakePlannerModelProvider:
     """Deterministic provider for tests and offline notebook examples."""
 
@@ -111,11 +143,12 @@ class OllamaPlannerModelProvider:
         *,
         model_name: str | None = None,
         host: str | None = None,
-        timeout_seconds: float = 60.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         self.model_name = model_name or os.environ.get(DEEPCYTOCAVE_MODEL_ENV_VAR, DEFAULT_DEEPCYTOCAVE_MODEL)
         self.host = validate_local_model_host(host or os.environ.get(OLLAMA_HOST_ENV_VAR, DEFAULT_OLLAMA_HOST))
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = resolve_model_timeout_seconds(timeout_seconds, DEFAULT_OLLAMA_TIMEOUT_SECONDS)
+        self.last_diagnostics: OllamaGenerationDiagnostics | None = None
         self._opener = urllib.request.build_opener(_NoCrossHostRedirectHandler(self.host))
 
     def generate(self, prompt: str) -> str:
@@ -123,6 +156,9 @@ class OllamaPlannerModelProvider:
             "model": ollama_model_name(self.model_name),
             "prompt": prompt,
             "stream": False,
+            "format": plan_model_json_schema(),
+            "think": False,
+            "keep_alive": OLLAMA_KEEP_ALIVE,
             "options": {"temperature": 0},
         }
         request = urllib.request.Request(
@@ -139,7 +175,11 @@ class OllamaPlannerModelProvider:
             body = exc.read().decode("utf-8", errors="replace")
             raise ModelInvocationError(f"Ollama returned HTTP {exc.code}: {extract_provider_error(body)}") from exc
         except urllib.error.URLError as exc:
+            if is_timeout_exception(exc):
+                raise ModelInvocationError(self._timeout_error_message()) from exc
             raise ModelInvocationError(f"Ollama request failed: {exc}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ModelInvocationError(self._timeout_error_message()) from exc
 
         if status < 200 or status >= 300:
             raise ModelInvocationError(f"Ollama returned HTTP {status}")
@@ -151,10 +191,19 @@ class OllamaPlannerModelProvider:
             raise ModelInvocationError("Ollama returned non-object JSON")
         if "error" in parsed:
             raise ModelInvocationError(f"Ollama returned an error: {str(parsed['error'])[:300]}")
+        self.last_diagnostics = parse_ollama_diagnostics(parsed)
         response_text = parsed.get("response")
         if not isinstance(response_text, str):
             raise ModelInvocationError("Ollama response is missing text field 'response'")
         return response_text
+
+    def _timeout_error_message(self) -> str:
+        return (
+            "Ollama timed out while awaiting model generation "
+            f"for model {ollama_model_name(self.model_name)!r} "
+            f"after {format_timeout_seconds(self.timeout_seconds)} seconds "
+            f"at host {self.host}"
+        )
 
 
 class JupyterAIPlannerAdapter:
@@ -299,6 +348,57 @@ def parse_plan_model_json(plan_json: str) -> Plan:
 
 def response_digest(raw_response: str) -> str:
     return hashlib.sha256(raw_response.encode("utf-8")).hexdigest()
+
+
+def resolve_model_timeout_seconds(timeout_seconds: float | None, default_seconds: float) -> float:
+    if timeout_seconds is not None:
+        return validate_model_timeout_seconds(timeout_seconds, "timeout_seconds")
+    raw = os.environ.get(DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR)
+    if raw is None or raw.strip() == "":
+        return validate_model_timeout_seconds(default_seconds, "default timeout_seconds")
+    try:
+        return validate_model_timeout_seconds(float(raw), DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR)
+    except ValueError as exc:
+        raise ValueError(f"{DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR} must be a positive number of seconds") from exc
+
+
+def validate_model_timeout_seconds(timeout_seconds: float, source: str) -> float:
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError(f"{source} must be a positive number of seconds")
+    return float(timeout_seconds)
+
+
+def format_timeout_seconds(timeout_seconds: float) -> str:
+    return str(int(timeout_seconds)) if timeout_seconds.is_integer() else str(timeout_seconds)
+
+
+def plan_model_json_schema() -> dict[str, Any]:
+    if hasattr(Plan, "model_json_schema"):
+        return Plan.model_json_schema()
+    return Plan.schema()
+
+
+def parse_ollama_diagnostics(parsed: dict[str, Any]) -> OllamaGenerationDiagnostics | None:
+    diagnostics: dict[str, int | str] = {}
+    for key in OLLAMA_DIAGNOSTIC_KEYS:
+        value = parsed.get(key)
+        if key == "done_reason":
+            if isinstance(value, str):
+                diagnostics[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            diagnostics[key] = value
+    if not diagnostics:
+        return None
+    return OllamaGenerationDiagnostics(**diagnostics)
+
+
+def is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        return isinstance(reason, BaseException) and is_timeout_exception(reason)
+    return False
 
 
 def validate_local_model_host(host: str) -> str:
