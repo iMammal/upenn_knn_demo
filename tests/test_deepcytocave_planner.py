@@ -284,7 +284,10 @@ def test_planner_prompt_forbids_code_and_requests_json_only() -> None:
     assert "Return only JSON" in prompt
     assert "Do not include markdown, prose, code, shell commands, Python, or arbitrary URLs" in prompt
     assert "temperature 0" in prompt
-    assert "Plan JSON Schema" in prompt
+    assert "Plan contract summary" in prompt
+    assert "structured output schema" in prompt
+    assert "Plan JSON Schema" not in prompt
+    assert '"$defs"' not in prompt
     assert set(ActionRegistry().names()) == {
         "export_session",
         "select_variants",

@@ -43,3 +43,6 @@ module_metrics_kmeans_*.json
 .idea/
 /notes/
 /catalog.json
+
+# Ignore secrets in '.env'
+.env

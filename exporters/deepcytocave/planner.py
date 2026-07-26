@@ -324,22 +324,60 @@ def default_action_specs() -> list[ActionSpec]:
 
 
 def build_planner_prompt(goal: str, catalog_context: dict[str, Any], session_state: dict[str, Any]) -> str:
-    schema = plan_schema()
     return (
         "You are a constrained DeepCytoCave planner. Return only JSON that validates "
-        "against the supplied Plan schema. Do not include markdown, prose, code, shell "
-        "commands, Python, or arbitrary URLs. The executor can only run allow-listed "
-        "actions. Specify scientific comparison intent in comparison_request using "
-        "catalog-visible values. Do not invent filenames, filesystem paths, canonical "
-        "variant IDs, dataset folder names, lookup table IDs, or CytoCave subject IDs. "
-        f"For action parameters, refer to the validated pair with comparison_ref "
-        f"{DEFAULT_COMPARISON_REF!r}; do not include left_variant_id or right_variant_id. "
-        "CytoCave remains the source of visualization state. Use temperature 0.\n\n"
+        "against the structured output schema. Do not include markdown, prose, code, "
+        "shell commands, Python, or arbitrary URLs. Use temperature 0.\n\n"
+        f"{planner_contract_summary()}\n\n"
         f"Goal:\n{goal}\n\n"
-        f"Catalog context JSON:\n{deterministic_json(catalog_context)}\n"
-        f"Current session state JSON:\n{deterministic_json(session_state)}\n"
-        f"Plan JSON Schema:\n{deterministic_json(schema)}"
+        f"Compact catalog context JSON:\n{deterministic_json(compact_catalog_context_for_prompt(catalog_context))}\n"
+        f"Current session state JSON:\n{deterministic_json(session_state)}"
     )
+
+
+def planner_contract_summary() -> str:
+    actions = ", ".join(ActionRegistry().names())
+    return (
+        "Plan contract summary:\n"
+        "- Required top-level fields: schema_version, goal, comparison_request, steps.\n"
+        "- comparison_request must specify scientific comparison intent: case_id, differing_parameter, left_value, right_value, "
+        "and fixed_parameters using only catalog-visible values.\n"
+        f"- Allowed action names: {actions}.\n"
+        f"- Every step must refer to the validated pair with comparison_ref {DEFAULT_COMPARISON_REF!r}; "
+        "do not include left_variant_id or right_variant_id.\n"
+        "- Do not invent filenames, filesystem paths, URLs, canonical variant IDs, dataset folders, "
+        "lookup table IDs, or CytoCave subject IDs.\n"
+        "- Compact valid step example: "
+        '{"step_id":"select_k20_k40","action":"select_variants",'
+        f'"parameters":{{"comparison_ref":"{DEFAULT_COMPARISON_REF}"}}}}'
+    )
+
+
+def compact_catalog_context_for_prompt(catalog_context: dict[str, Any]) -> dict[str, Any]:
+    allowed = {
+        "case_id",
+        "cases",
+        "comparison_ref",
+        "differing_parameter",
+        "available_values",
+        "fixed_parameters",
+        "left_value",
+        "right_value",
+        "parameters",
+    }
+    compact: dict[str, Any] = {}
+    for key in sorted(catalog_context):
+        if key in allowed:
+            compact[key] = sort_prompt_context_value(catalog_context[key])
+    return compact
+
+
+def sort_prompt_context_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: sort_prompt_context_value(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [sort_prompt_context_value(item) for item in value]
+    return value
 
 
 def plan_schema() -> dict[str, Any]:

@@ -13,6 +13,8 @@ sys.path.insert(0, str(REPO_ROOT))
 from exporters.deepcytocave.catalog import load_catalog
 from exporters.deepcytocave.jupyter_ai_adapter import (
     DEFAULT_DEEPCYTOCAVE_MODEL,
+    DEFAULT_OLLAMA_CONTEXT_LENGTH,
+    DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR,
     DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR,
     EmptyModelResponseError,
     FakePlannerModelProvider,
@@ -28,10 +30,11 @@ from exporters.deepcytocave.jupyter_ai_adapter import (
     plan_model_json_schema,
     normalize_model_response,
     response_digest,
+    resolve_model_context_length,
     resolve_model_timeout_seconds,
     validate_local_model_host,
 )
-from exporters.deepcytocave.planner import PRIMARY_PROMPT, Plan, build_planner_prompt
+from exporters.deepcytocave.planner import PRIMARY_PROMPT, Plan, build_planner_prompt, compact_catalog_context_for_prompt
 
 
 CATALOG_PATH = REPO_ROOT / "catalog.json"
@@ -190,7 +193,31 @@ def test_prompt_asks_for_symbolic_refs_not_variant_ids_or_paths() -> None:
     assert "comparison_ref 'primary_comparison'" in prompt
     assert "do not include left_variant_id or right_variant_id" in prompt
     assert "Do not invent filenames" in prompt
+    assert "Required top-level fields" in prompt
+    assert "Allowed action names" in prompt
+    assert "Plan JSON Schema" not in prompt
+    assert '"$defs"' not in prompt
+    assert "model_json_schema" not in prompt
     assert "UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16" not in prompt
+
+
+def test_compact_catalog_context_keeps_relevant_values_and_drops_authoritative_artifacts() -> None:
+    compact = compact_catalog_context_for_prompt(
+        {
+            **primary_catalog_context(),
+            "available_variants": ["UPENN-GBM-00013_11__n21760__max64000__s0__k20__c16"],
+            "topology_path": "deepcytocave_exports/data/topology.csv",
+            "network_file": "edges.csv",
+            "catalog": {"too": "large"},
+        }
+    )
+
+    assert compact == primary_catalog_context()
+    assert compact["available_values"] == {"knn_k": [20, 40]}
+    assert compact["fixed_parameters"]["seed"] == 0
+    assert "available_variants" not in compact
+    assert "topology_path" not in compact
+    assert "network_file" not in compact
 
 
 def test_adapter_generates_proposal_but_never_executes_plan(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -261,6 +288,31 @@ def test_optional_ollama_smoke_timeout_defaults_to_300_seconds(monkeypatch: pyte
     assert timeout == 300.0
 
 
+def test_ollama_context_length_defaults_to_8192(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR, raising=False)
+
+    provider = OllamaPlannerModelProvider()
+
+    assert provider.context_length == DEFAULT_OLLAMA_CONTEXT_LENGTH == 8192
+
+
+def test_ollama_context_length_uses_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR, "4096")
+
+    provider = OllamaPlannerModelProvider()
+
+    assert provider.context_length == 4096
+    assert resolve_model_context_length(2048) == 2048
+
+
+@pytest.mark.parametrize("raw", ["0", "1023", "131073", "8192.0", "nan", "inf", "-1", ""])
+def test_ollama_context_length_rejects_invalid_values(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv(DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR, raw)
+
+    with pytest.raises(ValueError, match=DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR):
+        OllamaPlannerModelProvider()
+
+
 def test_ollama_generate_payload_requests_schema_and_deterministic_options() -> None:
     response_payload = {
         "response": gold_plan_json(),
@@ -272,7 +324,7 @@ def test_ollama_generate_payload_requests_schema_and_deterministic_options() -> 
         "eval_duration": 404,
         "done_reason": "stop",
     }
-    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=9)
+    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=9, context_length=4096)
     opener = RecordingOllamaOpener(response_payload)
     provider._opener = opener  # noqa: SLF001
 
@@ -288,9 +340,10 @@ def test_ollama_generate_payload_requests_schema_and_deterministic_options() -> 
     assert payload["format"] == expected_schema
     assert payload["think"] is False
     assert payload["keep_alive"] == "10m"
-    assert payload["options"] == {"temperature": 0}
+    assert payload["options"] == {"temperature": 0, "num_ctx": 4096}
     assert provider.last_diagnostics is not None
     assert provider.last_diagnostics.as_dict() == {
+        "context_length": 4096,
         "total_duration": 101,
         "load_duration": 202,
         "prompt_eval_count": 11,
@@ -302,7 +355,7 @@ def test_ollama_generate_payload_requests_schema_and_deterministic_options() -> 
 
 
 def test_ollama_timeout_error_reports_context_without_prompt() -> None:
-    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=1.5)
+    provider = OllamaPlannerModelProvider(model_name="ollama:deepseek-r1:8b", timeout_seconds=1.5, context_length=2048)
     provider._opener = RecordingOllamaOpener(error=TimeoutError("do not leak transport detail"))  # noqa: SLF001
 
     with pytest.raises(ModelInvocationError) as excinfo:
@@ -313,6 +366,7 @@ def test_ollama_timeout_error_reports_context_without_prompt() -> None:
     assert "1.5 seconds" in message
     assert "http://127.0.0.1:11434" in message
     assert "awaiting model generation" in message
+    assert "num_ctx 2048" in message
     assert "sensitive planner prompt" not in message
     assert "do not leak transport detail" not in message
 

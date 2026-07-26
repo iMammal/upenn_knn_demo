@@ -30,10 +30,14 @@ from exporters.deepcytocave.planner import (
 
 DEEPCYTOCAVE_MODEL_ENV_VAR = "DEEPCYTOCAVE_MODEL"
 DEEPCYTOCAVE_MODEL_TIMEOUT_ENV_VAR = "DEEPCYTOCAVE_MODEL_TIMEOUT_SECONDS"
+DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR = "DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH"
 OLLAMA_HOST_ENV_VAR = "OLLAMA_HOST"
 DEFAULT_DEEPCYTOCAVE_MODEL = "ollama:deepseek-r1:8b"
 DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_TIMEOUT_SECONDS = 60.0
+DEFAULT_OLLAMA_CONTEXT_LENGTH = 8192
+MIN_OLLAMA_CONTEXT_LENGTH = 1024
+MAX_OLLAMA_CONTEXT_LENGTH = 131072
 OPTIONAL_OLLAMA_SMOKE_TIMEOUT_SECONDS = 300.0
 OLLAMA_KEEP_ALIVE = "10m"
 
@@ -114,6 +118,7 @@ class OllamaGenerationDiagnostics:
     eval_count: int | None = None
     eval_duration: int | None = None
     done_reason: str | None = None
+    context_length: int | None = None
 
     def as_dict(self) -> dict[str, int | str]:
         return {key: value for key, value in self.__dict__.items() if value is not None}
@@ -144,10 +149,12 @@ class OllamaPlannerModelProvider:
         model_name: str | None = None,
         host: str | None = None,
         timeout_seconds: float | None = None,
+        context_length: int | None = None,
     ) -> None:
         self.model_name = model_name or os.environ.get(DEEPCYTOCAVE_MODEL_ENV_VAR, DEFAULT_DEEPCYTOCAVE_MODEL)
         self.host = validate_local_model_host(host or os.environ.get(OLLAMA_HOST_ENV_VAR, DEFAULT_OLLAMA_HOST))
         self.timeout_seconds = resolve_model_timeout_seconds(timeout_seconds, DEFAULT_OLLAMA_TIMEOUT_SECONDS)
+        self.context_length = resolve_model_context_length(context_length)
         self.last_diagnostics: OllamaGenerationDiagnostics | None = None
         self._opener = urllib.request.build_opener(_NoCrossHostRedirectHandler(self.host))
 
@@ -159,7 +166,7 @@ class OllamaPlannerModelProvider:
             "format": plan_model_json_schema(),
             "think": False,
             "keep_alive": OLLAMA_KEEP_ALIVE,
-            "options": {"temperature": 0},
+            "options": {"temperature": 0, "num_ctx": self.context_length},
         }
         request = urllib.request.Request(
             f"{self.host}/api/generate",
@@ -173,28 +180,34 @@ class OllamaPlannerModelProvider:
                 body = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
-            raise ModelInvocationError(f"Ollama returned HTTP {exc.code}: {extract_provider_error(body)}") from exc
+            raise ModelInvocationError(
+                f"Ollama returned HTTP {exc.code} {self._generation_context()}: {extract_provider_error(body)}"
+            ) from exc
         except urllib.error.URLError as exc:
             if is_timeout_exception(exc):
                 raise ModelInvocationError(self._timeout_error_message()) from exc
-            raise ModelInvocationError(f"Ollama request failed: {exc}") from exc
+            raise ModelInvocationError(f"Ollama request failed {self._generation_context()}: {exc}") from exc
         except (TimeoutError, socket.timeout) as exc:
             raise ModelInvocationError(self._timeout_error_message()) from exc
 
         if status < 200 or status >= 300:
-            raise ModelInvocationError(f"Ollama returned HTTP {status}")
+            raise ModelInvocationError(f"Ollama returned HTTP {status} {self._generation_context()}")
         try:
             parsed = json.loads(body)
         except json.JSONDecodeError as exc:
-            raise ModelInvocationError("Ollama returned invalid JSON") from exc
+            raise ModelInvocationError(f"Ollama returned invalid JSON {self._generation_context()}") from exc
         if not isinstance(parsed, dict):
-            raise ModelInvocationError("Ollama returned non-object JSON")
+            raise ModelInvocationError(f"Ollama returned non-object JSON {self._generation_context()}")
         if "error" in parsed:
-            raise ModelInvocationError(f"Ollama returned an error: {str(parsed['error'])[:300]}")
-        self.last_diagnostics = parse_ollama_diagnostics(parsed)
+            raise ModelInvocationError(
+                f"Ollama returned an error {self._generation_context()}: {str(parsed['error'])[:300]}"
+            )
+        self.last_diagnostics = parse_ollama_diagnostics(parsed, context_length=self.context_length)
         response_text = parsed.get("response")
         if not isinstance(response_text, str):
-            raise ModelInvocationError("Ollama response is missing text field 'response'")
+            raise ModelInvocationError(
+                f"Ollama response is missing text field 'response' {self._generation_context()}"
+            )
         return response_text
 
     def _timeout_error_message(self) -> str:
@@ -202,7 +215,16 @@ class OllamaPlannerModelProvider:
             "Ollama timed out while awaiting model generation "
             f"for model {ollama_model_name(self.model_name)!r} "
             f"after {format_timeout_seconds(self.timeout_seconds)} seconds "
-            f"at host {self.host}"
+            f"at host {self.host} with num_ctx {self.context_length}"
+        )
+
+    def _generation_context(self) -> str:
+        return (
+            "while awaiting model generation "
+            f"for model {ollama_model_name(self.model_name)!r} "
+            f"at host {self.host} "
+            f"with timeout {format_timeout_seconds(self.timeout_seconds)} seconds "
+            f"and num_ctx {self.context_length}"
         )
 
 
@@ -368,6 +390,38 @@ def validate_model_timeout_seconds(timeout_seconds: float, source: str) -> float
     return float(timeout_seconds)
 
 
+def resolve_model_context_length(context_length: int | None) -> int:
+    if context_length is not None:
+        return validate_model_context_length(context_length, "context_length")
+    raw = os.environ.get(DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR)
+    if raw is None:
+        return DEFAULT_OLLAMA_CONTEXT_LENGTH
+    try:
+        return validate_model_context_length(parse_context_length(raw), DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR)
+    except ValueError as exc:
+        raise ValueError(
+            f"{DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH_ENV_VAR} must be an integer from "
+            f"{MIN_OLLAMA_CONTEXT_LENGTH} to {MAX_OLLAMA_CONTEXT_LENGTH}"
+        ) from exc
+
+
+def parse_context_length(raw: str) -> int:
+    stripped = raw.strip()
+    if not stripped or any(char not in "0123456789" for char in stripped):
+        raise ValueError("context length must be an integer")
+    return int(stripped)
+
+
+def validate_model_context_length(context_length: int, source: str) -> int:
+    if isinstance(context_length, bool) or not isinstance(context_length, int):
+        raise ValueError(f"{source} must be an integer")
+    if context_length < MIN_OLLAMA_CONTEXT_LENGTH or context_length > MAX_OLLAMA_CONTEXT_LENGTH:
+        raise ValueError(
+            f"{source} must be from {MIN_OLLAMA_CONTEXT_LENGTH} to {MAX_OLLAMA_CONTEXT_LENGTH}"
+        )
+    return context_length
+
+
 def format_timeout_seconds(timeout_seconds: float) -> str:
     return str(int(timeout_seconds)) if timeout_seconds.is_integer() else str(timeout_seconds)
 
@@ -378,8 +432,8 @@ def plan_model_json_schema() -> dict[str, Any]:
     return Plan.schema()
 
 
-def parse_ollama_diagnostics(parsed: dict[str, Any]) -> OllamaGenerationDiagnostics | None:
-    diagnostics: dict[str, int | str] = {}
+def parse_ollama_diagnostics(parsed: dict[str, Any], *, context_length: int) -> OllamaGenerationDiagnostics:
+    diagnostics: dict[str, int | str] = {"context_length": context_length}
     for key in OLLAMA_DIAGNOSTIC_KEYS:
         value = parsed.get(key)
         if key == "done_reason":
@@ -387,8 +441,6 @@ def parse_ollama_diagnostics(parsed: dict[str, Any]) -> OllamaGenerationDiagnost
                 diagnostics[key] = value
         elif isinstance(value, int) and not isinstance(value, bool):
             diagnostics[key] = value
-    if not diagnostics:
-        return None
     return OllamaGenerationDiagnostics(**diagnostics)
 
 

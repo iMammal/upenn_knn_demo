@@ -224,8 +224,15 @@ Local model defaults:
 
 - `DEEPCYTOCAVE_MODEL=ollama:deepseek-r1:8b`
 - `OLLAMA_HOST=http://127.0.0.1:11434`
+- `DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH=8192`
 - `DEEPCYTOCAVE_MODEL_TIMEOUT_SECONDS=60` for normal adapter use; the optional
   local model smoke test defaults to 300 seconds when this variable is unset.
+
+The Ollama request sends the full `Plan` Pydantic schema through structured
+output `format`. The textual prompt intentionally uses a compact contract
+summary and compact catalog context to avoid duplicating the full schema in the
+model context. Reduce `DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH` if local GPU/host
+memory is constrained.
 
 Only `localhost` and `127.0.0.1` model hosts are accepted by default; embedded
 credentials, URL paths, queries, fragments, and remote hosts are rejected.
@@ -307,6 +314,7 @@ Run the optional local model smoke test:
 
 ```powershell
 $env:DEEPCYTOCAVE_MODEL_TESTS = "1"
+$env:DEEPCYTOCAVE_MODEL_CONTEXT_LENGTH = "8192"
 python -m pytest tests/test_jupyter_ai_adapter.py::test_optional_ollama_model_smoke_returns_typed_plan -q
 ```
 
