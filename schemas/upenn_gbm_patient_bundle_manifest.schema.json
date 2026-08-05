@@ -1,0 +1,116 @@
+{
+  "$id": "https://cytocave.local/schemas/upenn_gbm_patient_bundle_manifest.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": true,
+  "properties": {
+    "bundle_id": {
+      "type": "string"
+    },
+    "dataset": {
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "edge_semantics": {
+      "type": "object"
+    },
+    "edge_table": {
+      "required": [
+        "path",
+        "format"
+      ],
+      "type": "object"
+    },
+    "expert_masks": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "known_limitations": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "mri_modalities": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "node_table": {
+      "required": [
+        "path",
+        "format"
+      ],
+      "type": "object"
+    },
+    "patient_id": {
+      "type": "string"
+    },
+    "preprocessing_provenance": {
+      "type": "object"
+    },
+    "provenance": {
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "source_file_references": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "source_identifiers": {
+      "type": "object"
+    },
+    "spatial_geometry": {
+      "type": "object"
+    },
+    "target_label": {
+      "type": "object"
+    },
+    "timepoints": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "unresolved_semantics": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "bundle_id",
+    "dataset",
+    "patient_id",
+    "timepoints",
+    "node_table",
+    "edge_table",
+    "edge_semantics",
+    "target_label",
+    "provenance",
+    "known_limitations",
+    "unresolved_semantics"
+  ],
+  "title": "UPENN-GBM Patient Bundle manifest",
+  "type": "object"
+}
